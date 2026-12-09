@@ -8,14 +8,17 @@ describe('App', () => {
     localStorage.clear();
   });
 
-  it('renders Boxing Mate scaffold with default settings', () => {
+  it('renders Boxing Mate vertical slice with default settings and hand-wrap controls', () => {
     render(<App />);
 
     expect(
       screen.getByRole('heading', { name: 'Boxing Mate' }),
     ).toBeInTheDocument();
-    expect(screen.getByText('3 Minutes')).toBeInTheDocument();
-    expect(screen.getByText('Default Male')).toBeInTheDocument();
+    expect(screen.getByLabelText('Round timer')).toHaveTextContent('03:00');
+    expect(screen.getByLabelText('Voice Coach')).toHaveValue('default_male');
+    expect(
+      screen.getByRole('button', { name: 'Start Round' }),
+    ).toBeInTheDocument();
   });
 
   it('reflects persisted settings loaded from localStorage', () => {
@@ -25,12 +28,19 @@ describe('App', () => {
         version: 1,
         roundDurationSeconds: 60,
         voicePersona: 'old_school_cornerman',
+        demoMode: true,
       }),
     );
 
     render(<App />);
 
-    expect(screen.getByText('1 Minute')).toBeInTheDocument();
-    expect(screen.getByText('Old-School Cornerman')).toBeInTheDocument();
+    expect(screen.getByLabelText('Round timer')).toHaveTextContent('01:00');
+    expect(screen.getByLabelText('Voice Coach')).toHaveValue(
+      'old_school_cornerman',
+    );
+    expect(screen.getByRole('tab', { name: 'Demo' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
   });
 });
