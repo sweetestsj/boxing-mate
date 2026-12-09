@@ -65,8 +65,8 @@ Round Ended (timer 0:00 or early End Round)
 - `migrateSettings(raw: unknown): UserSettings` is pure and exception-safe:
   - Rejects non-record values (`null`, primitives, arrays, `Date`) and returns a fresh copy of `DEFAULT_SETTINGS`.
   - Migrates legacy v0 keys (`durationMinutes: 1 | 2 | 3` -> `60 | 120 | 180`, `persona` -> `voicePersona`) when v1 keys are absent or legacy `version` is `0`/`undefined`.
-  - Validates durations strictly (`Number.isFinite` and `60 | 120 | 180`), personas against `VOICE_PERSONA_IDS`, booleans strictly (`typeof === 'boolean'`), and `customVoiceEndpoint` against `http:`, `https:`, or relative `/` paths (blocking `javascript:`, `data:`, and malformed URLs).
-  - Constructs a fresh object from allowlisted keys via `Object.prototype.hasOwnProperty.call` inside guarded reads so prototype-pollution payloads (`__proto__`, `constructor`, `prototype`) and throwing getters never mutate `Object.prototype` or throw.
+  - Validates durations strictly (`Number.isFinite` and `60 | 120 | 180`), personas against `VOICE_PERSONA_IDS`, booleans strictly (`typeof === 'boolean'`), and `customVoiceEndpoint` against bounded length (`<= 2048`), zero ASCII control chars/backslashes/whitespace, no embedded credentials, explicit `http://` / `https://` URLs, or same-origin relative `/` paths verified via WHATWG `URL`.
+  - Constructs a fresh object from allowlisted keys via `Object.prototype.hasOwnProperty.call` inside per-property guarded reads so prototype-pollution payloads (`__proto__`, `constructor`, `prototype`), throwing getters, and throwing `Proxy` traps isolate failures to individual fields without throwing or mutating `Object.prototype`.
 - `loadSettings(storage?)` and `saveSettings(settings, storage?)` accept a minimal `StorageLike` interface so core logic remains testable without DOM `window`.
 
 ## PWA Configuration

@@ -7,6 +7,12 @@ import {
 
 export const SETTINGS_VERSION = 1 as const;
 export const SETTINGS_STORAGE_KEY = 'boxing-mate:settings';
+export const MAX_CUSTOM_VOICE_ENDPOINT_LENGTH = 2048;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const WHITESPACE_RE = /\s/;
+const HTTP_HTTPS_PREFIX_RE = /^https?:\/\//i;
+const RELATIVE_BASE_ORIGIN = 'https://boxing-mate.local';
 
 export interface UserSettings {
   version: typeof SETTINGS_VERSION;
@@ -48,10 +54,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function safeGetOwn(record: Record<string, unknown>, key: string): unknown {
-  if (!Object.prototype.hasOwnProperty.call(record, key)) {
-    return undefined;
-  }
   try {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) {
+      return undefined;
+    }
     return record[key];
   } catch {
     return undefined;
@@ -77,19 +83,56 @@ function sanitizeCustomVoiceEndpoint(value: unknown): string {
   if (typeof value !== 'string') {
     return DEFAULT_SETTINGS.customVoiceEndpoint;
   }
+  if (CONTROL_CHAR_RE.test(value)) {
+    return '';
+  }
   const trimmed = value.trim();
-  if (trimmed === '') {
+  if (
+    trimmed === '' ||
+    trimmed.length > MAX_CUSTOM_VOICE_ENDPOINT_LENGTH ||
+    WHITESPACE_RE.test(trimmed) ||
+    trimmed.includes('\\')
+  ) {
     return '';
   }
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return trimmed;
-  }
+
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return trimmed;
+    if (trimmed.startsWith('/')) {
+      if (trimmed.startsWith('//')) {
+        return '';
+      }
+      const parsed = new URL(trimmed, RELATIVE_BASE_ORIGIN);
+      if (
+        parsed.origin !== RELATIVE_BASE_ORIGIN ||
+        parsed.username !== '' ||
+        parsed.password !== '' ||
+        !parsed.pathname.startsWith('/') ||
+        parsed.pathname.startsWith('//')
+      ) {
+        return '';
+      }
+      const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      return normalized.length <= MAX_CUSTOM_VOICE_ENDPOINT_LENGTH
+        ? normalized
+        : '';
     }
-    return '';
+
+    if (!HTTP_HTTPS_PREFIX_RE.test(trimmed)) {
+      return '';
+    }
+
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.hostname === ''
+    ) {
+      return '';
+    }
+    return parsed.href.length <= MAX_CUSTOM_VOICE_ENDPOINT_LENGTH
+      ? parsed.href
+      : '';
   } catch {
     return '';
   }

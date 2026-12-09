@@ -5,7 +5,7 @@
 /**
  * Canonical MediaPipe BlazePose 33-landmark indices used by Boxing Mate heuristics.
  */
-export const POSE_LANDMARK = {
+export const POSE_LANDMARK = Object.freeze({
   NOSE: 0,
   LEFT_EYE: 2,
   RIGHT_EYE: 5,
@@ -19,7 +19,7 @@ export const POSE_LANDMARK = {
   RIGHT_WRIST: 16,
   LEFT_HIP: 23,
   RIGHT_HIP: 24,
-} as const;
+} as const);
 
 export type PoseLandmarkIndex =
   (typeof POSE_LANDMARK)[keyof typeof POSE_LANDMARK];
@@ -47,9 +47,8 @@ export interface PoseFrame {
  */
 export type RoundDurationSeconds = 60 | 120 | 180;
 
-export const ROUND_DURATIONS_SECONDS: readonly RoundDurationSeconds[] = [
-  60, 120, 180,
-] as const;
+export const ROUND_DURATIONS_SECONDS: readonly RoundDurationSeconds[] =
+  Object.freeze([60, 120, 180] as const);
 
 /**
  * Deterministic round timer state machine phases.
@@ -66,13 +65,13 @@ export type VoicePersonaId =
   | 'calm_technician'
   | 'custom';
 
-export const VOICE_PERSONA_IDS: readonly VoicePersonaId[] = [
+export const VOICE_PERSONA_IDS: readonly VoicePersonaId[] = Object.freeze([
   'default_male',
   'default_female',
   'old_school_cornerman',
   'calm_technician',
   'custom',
-] as const;
+] as const);
 
 /**
  * Coaching cue categories emitted by the live heuristics loop.
@@ -89,12 +88,13 @@ export type CueCategory =
  */
 export type CuePriority = 'low' | 'medium' | 'high' | 'critical';
 
-export const CUE_PRIORITY_RANK: Record<CuePriority, number> = {
-  low: 1,
-  medium: 2,
-  high: 3,
-  critical: 4,
-};
+export const CUE_PRIORITY_RANK: Readonly<Record<CuePriority, number>> =
+  Object.freeze({
+    low: 1,
+    medium: 2,
+    high: 3,
+    critical: 4,
+  });
 
 /**
  * Live coaching cue scheduled for voice playback.

@@ -31,7 +31,7 @@ describe('core domain constants', () => {
     expect(CUE_PRIORITY_RANK.high).toBeLessThan(CUE_PRIORITY_RANK.critical);
   });
 
-  it('exposes canonical round durations and voice persona IDs', () => {
+  it('exposes canonical frozen round durations, voice persona IDs, landmarks, and ranks', () => {
     expect(ROUND_DURATIONS_SECONDS).toEqual([60, 120, 180]);
     expect(VOICE_PERSONA_IDS).toEqual([
       'default_male',
@@ -40,5 +40,9 @@ describe('core domain constants', () => {
       'calm_technician',
       'custom',
     ]);
+    expect(Object.isFrozen(POSE_LANDMARK)).toBe(true);
+    expect(Object.isFrozen(ROUND_DURATIONS_SECONDS)).toBe(true);
+    expect(Object.isFrozen(VOICE_PERSONA_IDS)).toBe(true);
+    expect(Object.isFrozen(CUE_PRIORITY_RANK)).toBe(true);
   });
 });

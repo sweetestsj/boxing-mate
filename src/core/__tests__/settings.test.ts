@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_SETTINGS,
+  MAX_CUSTOM_VOICE_ENDPOINT_LENGTH,
   SETTINGS_STORAGE_KEY,
   SETTINGS_VERSION,
   loadSettings,
@@ -208,7 +209,7 @@ describe('migrateSettings', () => {
     });
   });
 
-  it('sanitizes customVoiceEndpoint and rejects dangerous URL schemes', () => {
+  it('sanitizes customVoiceEndpoint and rejects dangerous URLs, bypasses, control chars, credentials, and oversized inputs', () => {
     expect(
       migrateSettings({ customVoiceEndpoint: 'https://api.example.com/speak' })
         .customVoiceEndpoint,
@@ -220,14 +221,57 @@ describe('migrateSettings', () => {
     ).toBe('http://localhost:8787/tts');
 
     expect(
-      migrateSettings({ customVoiceEndpoint: '/api/tts' }).customVoiceEndpoint,
-    ).toBe('/api/tts');
+      migrateSettings({ customVoiceEndpoint: '/api/tts?voice=1#fast' })
+        .customVoiceEndpoint,
+    ).toBe('/api/tts?voice=1#fast');
+
+    const atLimitAbsolute =
+      'https://example.com/' +
+      'a'.repeat(MAX_CUSTOM_VOICE_ENDPOINT_LENGTH - 'https://example.com/'.length);
+    expect(atLimitAbsolute.length).toBe(MAX_CUSTOM_VOICE_ENDPOINT_LENGTH);
+    expect(
+      migrateSettings({ customVoiceEndpoint: atLimitAbsolute })
+        .customVoiceEndpoint,
+    ).toBe(atLimitAbsolute);
+
+    const atLimitRelative = '/' + 'a'.repeat(MAX_CUSTOM_VOICE_ENDPOINT_LENGTH - 1);
+    expect(atLimitRelative.length).toBe(MAX_CUSTOM_VOICE_ENDPOINT_LENGTH);
+    expect(
+      migrateSettings({ customVoiceEndpoint: atLimitRelative })
+        .customVoiceEndpoint,
+    ).toBe(atLimitRelative);
 
     const unsafeOrInvalid: unknown[] = [
       'javascript:alert(1)',
       'data:text/html,<script>alert(1)</script>',
       'file:///etc/passwd',
+      'blob:https://example.com/123',
       '//evil.example.com/tts',
+      '///evil.example.com/tts',
+      '/..//evil.example.com/tts',
+      '/.//evil.example.com/tts',
+      '/a/../..//evil.example.com/tts',
+      '/\\evil.example.com/tts',
+      '/\t/evil.example.com/tts',
+      '/\n/evil.example.com/tts',
+      '/\r/evil.example.com/tts',
+      '/api/tts\\evil',
+      'https://example.com/tts\\evil',
+      'https://example.com/\r\nX-Injected: 1',
+      '/api/tts\u0000evil',
+      '/api/tts\u007fevil',
+      '\u0000https://example.com/tts',
+      '\n/api/tts',
+      'https://example.com/tts\n',
+      'https://example.com/with space',
+      '/api/with space',
+      'https:evil.example.com/tts',
+      'http:evil.example.com/tts',
+      'https://user:pass@evil.example.com/tts',
+      'https://user@evil.example.com/tts',
+      'http://:pass@evil.example.com/tts',
+      'https://example.com/' + 'a'.repeat(MAX_CUSTOM_VOICE_ENDPOINT_LENGTH),
+      '/' + 'a'.repeat(MAX_CUSTOM_VOICE_ENDPOINT_LENGTH),
       'not a valid url',
       '   ',
       12345,
@@ -290,6 +334,36 @@ describe('migrateSettings', () => {
       ...DEFAULT_SETTINGS,
       voicePersona: 'old_school_cornerman',
     });
+
+    const hostileProxy = new Proxy(
+      { voicePersona: 'old_school_cornerman', roundDurationSeconds: 60 },
+      {
+        getOwnPropertyDescriptor(target, prop) {
+          if (prop === 'roundDurationSeconds') {
+            throw new Error('trap boom');
+          }
+          return Object.getOwnPropertyDescriptor(target, prop);
+        },
+      },
+    );
+
+    expect(() => migrateSettings(hostileProxy)).not.toThrow();
+    expect(migrateSettings(hostileProxy)).toEqual({
+      ...DEFAULT_SETTINGS,
+      voicePersona: 'old_school_cornerman',
+      roundDurationSeconds: DEFAULT_SETTINGS.roundDurationSeconds,
+    });
+
+    const hostileProtoProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('proto trap boom');
+        },
+      },
+    );
+    expect(() => migrateSettings(hostileProtoProxy)).not.toThrow();
+    expect(migrateSettings(hostileProtoProxy)).toEqual(DEFAULT_SETTINGS);
   });
 });
 
