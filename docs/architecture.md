@@ -119,7 +119,7 @@ Round Ended (timer 0:00 or early End Round)
 
 ### Canonical Port & Vite Tailscale Proxy (`vite.config.ts`)
 - Canonical port **`5852`** is derived deterministically from `1024 + (sha256('boxing-mate').readUInt16BE(0) % 8976)` (with **`5853`** used by the local dev API proxy when `BOXING_MATE_API_DEV=1`).
-- `vite.config.ts` binds both `server` and `preview` to `127.0.0.1:5852` (`strictPort: true`, `allowedHosts: ['.ts.net']`) and proxies `/api` to `http://127.0.0.1:5853`.
+- `vite.config.ts` defaults both `server` and `preview` to `127.0.0.1:5852` (`strictPort: true`, `allowedHosts: ['.ts.net']`) and proxies `/api` to `http://127.0.0.1:5853`, while supporting optional `VITE_HOST` and `VITE_API_PROXY_TARGET` environment overrides (used by the Docker Compose `dev` profile: `VITE_HOST=0.0.0.0` and `VITE_API_PROXY_TARGET=http://boxing-mate-api-dev:5853`).
 
 ### Zero-Dependency Node HTTP Server (`server/`)
 - Compiled cleanly alongside shared `src/core/` via `tsconfig.server.json` (`ES2022` / `NodeNext` strict ESM) into `dist-server/`.
@@ -135,11 +135,16 @@ Round Ended (timer 0:00 or early End Round)
 
 ### Running on Mac mini + Tailscale
 
-- **Option B (Vite HMR + API Proxy)**:
+- **Docker Compose (Primary One-Command Startup — `Dockerfile`, `.dockerignore`, `docker-compose.yml`)**:
+  - Multi-stage `Dockerfile`: `builder` (`node:22-alpine`, `npm ci`, `npm run build`) compiles `dist/` and `dist-server/`; `runtime` (`node:22-alpine`, `ENV NODE_ENV=production HOST=0.0.0.0 PORT=5852`, non-root `USER node`, zero runtime `node_modules`) copies only `package.json`, `dist/`, and `dist-server/` with `--chown=node:node` and defines a `/api/health` `HEALTHCHECK`.
+  - `.dockerignore` excludes `.git`, `.gitignore`, `.env*`, `node_modules`, `dist`, `dist-server`, `coverage`, `*.log`, `*.tsbuildinfo`, and `.DS_Store` so secrets are never baked into image layers.
+  - `docker-compose.yml` defines the default `boxing-mate` service (`docker compose up -d --build`) binding `127.0.0.1:5852:5852`, `restart: unless-stopped`, optional `env_file: [{ path: .env, required: false }]`, `HOST=0.0.0.0` / `PORT=5852` container overrides, and `extra_hosts: ["host.docker.internal:host-gateway"]` so `LOCAL_TTS_URL=http://host.docker.internal:...` reaches Mac mini host TTS servers.
+  - Optional `dev` profile (`boxing-mate-api-dev` on internal `5853` + `boxing-mate-web-dev` on `127.0.0.1:5852:5852`): run `docker compose --profile dev up boxing-mate-web-dev` (after stopping `boxing-mate`) for Vite HMR live dev behind `tailscale serve --bg 5852`.
+- **Native Option B (Vite HMR + API Proxy)**:
   1. `npm run dev:server` (builds `dist-server/` and starts API server on `127.0.0.1:5853`)
   2. `npm run dev` (starts Vite on `127.0.0.1:5852`, proxying `/api` to `:5853`)
   3. `tailscale serve --bg 5852`
-- **Production (Single Process)**:
+- **Native Production (Single Process)**:
   1. `npm run build` (runs dual `typecheck`, `vite build`, and `build:server`)
   2. `npm start` (serves `dist/` + `/api/*` on `127.0.0.1:5852`)
   3. `tailscale serve --bg 5852`

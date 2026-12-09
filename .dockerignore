@@ -1,0 +1,13 @@
+.git
+.gitignore
+.env
+.env.*
+.env*
+*.local
+node_modules
+dist
+dist-server
+coverage
+*.log
+*.tsbuildinfo
+.DS_Store
