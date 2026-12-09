@@ -58,6 +58,7 @@ export function CameraStage({
 }: CameraStageProps) {
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    event.target.value = '';
     if (file) {
       onSelectReplayFile(file);
     }

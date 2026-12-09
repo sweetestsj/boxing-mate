@@ -97,8 +97,8 @@ Round Ended (timer 0:00 or early End Round)
 
 - `src/runtime/webAudioBell.ts`: `WebAudioBell` synthesizes countdown beeps, harmonic ring bells (`ringRoundStart`, `ringRoundEnd`), and the 10-second wooden clapper (`playTenSecondClapper`), with synchronous user-gesture unlock and safe no-op fallback if `AudioContext` is absent.
 - `src/runtime/webSpeechVoice.ts`: `WebSpeechVoiceAdapter` wraps `window.speechSynthesis` behind `VoiceAdapter`, mapping personas to pitch/rate/voice selection and unlocking speech synchronously inside the Start Round tap.
-- `src/runtime/wakeLock.ts`: `WakeLockManager` acquires `'screen'` wake locks during active rounds, automatically re-acquiring on `visibilitychange`, and cleans up all sentinel/document listeners on `release()`/`dispose()`.
-- `src/runtime/recorder.ts`: `RoundRecorder` wraps `MediaRecorder` with MIME fallback, creates downloadable `Blob` ObjectURLs on `stop()`, and guarantees `URL.revokeObjectURL` cleanup on `revoke()`/`dispose()`.
+- `src/runtime/wakeLock.ts`: `WakeLockManager` acquires `'screen'` wake locks during active rounds with `requestEpoch` isolation (releasing stale/superseded sentinels immediately), automatically re-acquires on `visibilitychange`, and cleans up all sentinel/document listeners on `release()`/`dispose()`.
+- `src/runtime/recorder.ts`: `RoundRecorder` wraps `MediaRecorder` with MIME fallback, enforces a bounded stop timeout (`stopTimeoutMs`), settles pending `stop()` calls on `revoke()`/`dispose()`, and guarantees `URL.revokeObjectURL` cleanup.
 - `src/runtime/demoPoseGenerator.ts`: `DemoPoseGenerator` produces deterministic 33-landmark shadowboxing frames (jabs, crosses, head slips, guard drop, and inactivity lull) plus `renderDemoBoxerScene` canvas visualization.
 - `src/runtime/poseTracker.ts`: `PoseTracker` wraps `@mediapipe/tasks-vision` `PoseLandmarker` (`runningMode: 'VIDEO'`, `numPoses: 1`, GPU->CPU fallback), exports `requestCameraStream` with permission/device fallback guidance, and `drawPoseOverlay` for mirrored canvas skeleton rendering.
 

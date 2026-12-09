@@ -270,6 +270,53 @@ describe('WakeLockManager', () => {
     expect(await manager.acquire()).toBe(false);
     await expect(manager.release()).resolves.toBeUndefined();
   });
+
+  it('releases stale sentinels immediately on acquire()->release()->acquire() and concurrent acquire() races', async () => {
+    const resolvers: Array<(s: WakeLockSentinelLike) => void> = [];
+    const releasedIds: number[] = [];
+    let nextId = 0;
+
+    const makeSentinel = (): WakeLockSentinelLike => {
+      const id = ++nextId;
+      return {
+        released: false,
+        release() {
+          releasedIds.push(id);
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      };
+    };
+
+    const manager = new WakeLockManager({
+      wakeLockApi: {
+        request() {
+          return new Promise<WakeLockSentinelLike>((resolve) => {
+            resolvers.push(resolve);
+          });
+        },
+      },
+      documentRef: null,
+    });
+
+    // Exact QA repro: acquire #1 pending -> release -> acquire #2 pending -> #2 resolves first -> #1 resolves late
+    const p1 = manager.acquire();
+    await manager.release();
+    const p2 = manager.acquire();
+
+    expect(resolvers).toHaveLength(2);
+    resolvers[1](makeSentinel()); // id 1 (for request #2)
+    expect(await p2).toBe(true);
+    expect(manager.isActive()).toBe(true);
+
+    resolvers[0](makeSentinel()); // id 2 (stale request #1 resolving late)
+    expect(await p1).toBe(false);
+    expect(releasedIds).toEqual([2]); // Stale sentinel #1 immediately released
+    expect(manager.isActive()).toBe(true);
+
+    await manager.dispose();
+    expect(releasedIds).toEqual([2, 1]); // Both sentinels released cleanly
+  });
 });
 
 describe('RoundRecorder', () => {
@@ -337,6 +384,108 @@ describe('RoundRecorder', () => {
     expect(recorder.start({} as MediaStream)).toBe(false);
     expect(await recorder.stop()).toBeNull();
   });
+
+  it('resolves stop() with null on timeout and settles pending stop() cleanly on dispose() or revoke() without leaking ObjectURLs', async () => {
+    vi.useFakeTimers();
+
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+
+    const hangingRecorder = (): MediaRecorderLike => ({
+      state: 'inactive',
+      ondataavailable: null,
+      onstop: null,
+      onerror: null,
+      start() {
+        (this as { state: string }).state = 'recording';
+      },
+      stop() {
+        // Deliberately never fires onstop or onerror
+        (this as { state: string }).state = 'inactive';
+      },
+    });
+
+    const urlApi = {
+      createObjectURL() {
+        const u = `blob:rec-${createdUrls.length + 1}`;
+        createdUrls.push(u);
+        return u;
+      },
+      revokeObjectURL(url: string) {
+        revokedUrls.push(url);
+      },
+    };
+
+    // 1. Timeout prevents hanging forever
+    const timeoutRec = new RoundRecorder({
+      createRecorder: hangingRecorder,
+      urlApi,
+      stopTimeoutMs: 1000,
+    });
+    expect(timeoutRec.start({} as MediaStream)).toBe(true);
+    const timeoutStopPromise = timeoutRec.stop();
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(timeoutStopPromise).resolves.toBeNull();
+    expect(createdUrls).toEqual([]);
+
+    // 2. dispose() during pending stop() resolves immediately and blocks late onstop ObjectURL creation
+    let capturedInst: MediaRecorderLike | null = null;
+    const disposeRec = new RoundRecorder({
+      createRecorder: () => {
+        capturedInst = {
+          state: 'inactive',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {
+            (this as { state: string }).state = 'recording';
+          },
+          stop() {
+            (this as { state: string }).state = 'inactive';
+            this.ondataavailable?.({ data: new Blob(['chunk']) });
+          },
+        };
+        return capturedInst;
+      },
+      urlApi,
+    });
+    disposeRec.start({} as MediaStream);
+    const disposeStopPromise = disposeRec.stop();
+    disposeRec.dispose();
+    await expect(disposeStopPromise).resolves.toBeNull();
+    // Simulate late onstop attempt if a broken implementation kept callback
+    (capturedInst as MediaRecorderLike | null)?.onstop?.();
+    expect(createdUrls).toEqual([]);
+    expect(revokedUrls).toEqual([]);
+
+    // 3. revoke() during pending stop() cancels ObjectURL creation and resolves null
+    let revokeInst: MediaRecorderLike | null = null;
+    const revokeRec = new RoundRecorder({
+      createRecorder: () => {
+        revokeInst = {
+          state: 'inactive',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {
+            (this as { state: string }).state = 'recording';
+          },
+          stop() {
+            (this as { state: string }).state = 'inactive';
+            this.ondataavailable?.({ data: new Blob(['chunk']) });
+          },
+        };
+        return revokeInst;
+      },
+      urlApi,
+    });
+    revokeRec.start({} as MediaStream);
+    const revokeStopPromise = revokeRec.stop();
+    revokeRec.revoke();
+    await expect(revokeStopPromise).resolves.toBeNull();
+    (revokeInst as MediaRecorderLike | null)?.onstop?.();
+    expect(createdUrls).toEqual([]);
+  });
 });
 
 describe('DemoPoseGenerator & BoxingAnalyzer integration', () => {
@@ -403,7 +552,8 @@ describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
 
     const frame = tracker.detectVideoFrame(fakeVideo, 100);
     expect(frame?.landmarks).toHaveLength(33);
-    // Non-monotonic timestamp ignored
+    // Negative and non-monotonic timestamps ignored
+    expect(tracker.detectVideoFrame(fakeVideo, -0.5)).toBeNull();
     expect(tracker.detectVideoFrame(fakeVideo, 100)).toBeNull();
     expect(tracker.detectVideoFrame(fakeVideo, 50)).toBeNull();
 

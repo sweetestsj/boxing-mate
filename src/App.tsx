@@ -211,6 +211,7 @@ export function App({
   const sourceModeRef = useRef<SourceMode>(sourceMode);
   const isFinalizingRef = useRef<boolean>(false);
   const roundGenerationRef = useRef<number>(0);
+  const summarySpeechEpochRef = useRef<number>(0);
   const voiceMountedRef = useRef<boolean>(false);
 
   hudRef.current = hud;
@@ -265,7 +266,7 @@ export function App({
       }
       cameraStreamRef.current = null;
     }
-    if (videoRef.current && sourceModeRef.current === 'camera') {
+    if (videoRef.current && videoRef.current.srcObject !== null) {
       videoRef.current.srcObject = null;
     }
   }, []);
@@ -306,7 +307,7 @@ export function App({
         setCameraError(null);
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
-          void videoRef.current.play?.().catch(() => {});
+          void Promise.resolve(videoRef.current.play?.()).catch(() => {});
         }
         const ok = await poseTrackerRef.current.init();
         if (!cancelled && !ok) {
@@ -368,12 +369,36 @@ export function App({
       if (ownsWakeLockRef.current && wakeLockRef.current) {
         void wakeLockRef.current.dispose();
       }
+      summarySpeechEpochRef.current += 1;
       voiceRef.current?.stop();
       if (ownsBellRef.current) {
         bellRef.current.dispose();
       }
     };
   }, [stopLoop, stopCameraTracks]);
+
+  const speakSummaryText = useCallback(
+    (text: string, activeSettings: UserSettings) => {
+      if (!voiceRef.current) {
+        return;
+      }
+      const speechEpoch = ++summarySpeechEpochRef.current;
+      setIsSpeakingSummary(true);
+      void Promise.resolve(
+        voiceRef.current.speak(text, {
+          persona: activeSettings.voicePersona,
+          customEndpoint: activeSettings.customVoiceEndpoint,
+        }),
+      )
+        .catch(() => {})
+        .finally(() => {
+          if (speechEpoch === summarySpeechEpochRef.current) {
+            setIsSpeakingSummary(false);
+          }
+        });
+    },
+    [],
+  );
 
   const speakCue = useCallback((cue: CoachingCue, activeSettings: UserSettings) => {
     const formatted = formatCueForPersona(cue, activeSettings.voicePersona);
@@ -398,69 +423,91 @@ export function App({
       }
       isFinalizingRef.current = true;
       const runGeneration = roundGenerationRef.current;
-      stopLoop();
 
-      bellRef.current.ringRoundEnd();
-      void wakeLockRef.current?.release();
-      if (sourceModeRef.current === 'replay') {
-        videoRef.current?.pause?.();
-      }
+      try {
+        stopLoop();
 
-      const videoUrl = await recorderRef.current.stop();
-      if (runGeneration !== roundGenerationRef.current) {
-        return;
-      }
-      setRecordedVideoUrl(videoUrl);
+        bellRef.current.ringRoundEnd();
+        void wakeLockRef.current?.release();
+        if (sourceModeRef.current === 'replay') {
+          videoRef.current?.pause?.();
+        }
 
-      const activeSettings = settingsRef.current;
-      const telemetry =
-        analyzerRef.current?.getTelemetry(elapsedActiveMs) ??
-        new BoxingAnalyzer({
-          roundDurationSeconds: activeSettings.roundDurationSeconds,
-        }).getTelemetry(elapsedActiveMs);
+        let videoUrl: string | null = null;
+        try {
+          videoUrl = await recorderRef.current.stop();
+        } catch {
+          videoUrl = null;
+        }
 
-      const generated = await summaryAdapterRef.current.generateSummary({
-        telemetry,
-        persona: activeSettings.voicePersona,
-        customEndpoint: activeSettings.customVoiceEndpoint,
-      });
-      if (runGeneration !== roundGenerationRef.current) {
-        return;
-      }
+        if (runGeneration !== roundGenerationRef.current) {
+          const stillTracked = recorderRef.current.getObjectUrl?.() === videoUrl;
+          recorderRef.current.revoke();
+          if (
+            videoUrl &&
+            !stillTracked &&
+            typeof URL !== 'undefined' &&
+            typeof URL.revokeObjectURL === 'function'
+          ) {
+            URL.revokeObjectURL(videoUrl);
+          }
+          return;
+        }
+        setRecordedVideoUrl(videoUrl);
 
-      setSummary(generated);
-      commitHud({
-        ...hudRef.current,
-        phase: 'ended',
-        clockText: formatClock(
-          Math.max(0, activeSettings.roundDurationSeconds - elapsedActiveMs / 1000),
-        ),
-        countdownSeconds: 0,
-        leftPunches: telemetry.leftPunches,
-        rightPunches: telemetry.rightPunches,
-        totalPunches: telemetry.totalPunches,
-        guardAlert: false,
-        activeCueText: null,
-        isRecording: false,
-        wakeLockActive: false,
-      });
+        const activeSettings = settingsRef.current;
+        const telemetry =
+          analyzerRef.current?.getTelemetry(elapsedActiveMs) ??
+          new BoxingAnalyzer({
+            roundDurationSeconds: activeSettings.roundDurationSeconds,
+          }).getTelemetry(elapsedActiveMs);
 
-      if (activeSettings.voiceEnabled && voiceRef.current) {
-        setIsSpeakingSummary(true);
-        void voiceRef.current
-          .speak(generated.spokenText, {
+        let generated: CornermanSummary;
+        try {
+          generated = await summaryAdapterRef.current.generateSummary({
+            telemetry,
             persona: activeSettings.voicePersona,
             customEndpoint: activeSettings.customVoiceEndpoint,
-          })
-          .catch(() => {})
-          .finally(() => {
-            if (runGeneration === roundGenerationRef.current) {
-              setIsSpeakingSummary(false);
-            }
           });
+        } catch {
+          generated = await new DeterministicSummaryAdapter().generateSummary({
+            telemetry,
+            persona: activeSettings.voicePersona,
+          });
+        }
+
+        if (runGeneration !== roundGenerationRef.current) {
+          return;
+        }
+
+        setSummary(generated);
+        commitHud({
+          ...hudRef.current,
+          phase: 'ended',
+          clockText: formatClock(
+            Math.max(
+              0,
+              activeSettings.roundDurationSeconds - elapsedActiveMs / 1000,
+            ),
+          ),
+          countdownSeconds: 0,
+          leftPunches: telemetry.leftPunches,
+          rightPunches: telemetry.rightPunches,
+          totalPunches: telemetry.totalPunches,
+          guardAlert: false,
+          activeCueText: null,
+          isRecording: false,
+          wakeLockActive: false,
+        });
+
+        if (activeSettings.voiceEnabled && voiceRef.current) {
+          speakSummaryText(generated.spokenText, activeSettings);
+        }
+      } finally {
+        isFinalizingRef.current = false;
       }
     },
-    [commitHud, stopLoop],
+    [commitHud, speakSummaryText, stopLoop],
   );
 
   const handleTimerEvents = useCallback(
@@ -625,6 +672,7 @@ export function App({
   const resetRoundState = useCallback(
     (durationSeconds: RoundDurationSeconds) => {
       roundGenerationRef.current += 1;
+      summarySpeechEpochRef.current += 1;
       stopLoop();
       isFinalizingRef.current = false;
       currentCueRef.current = null;
@@ -668,6 +716,11 @@ export function App({
       return;
     }
 
+    roundGenerationRef.current += 1;
+    summarySpeechEpochRef.current += 1;
+    voiceRef.current?.stop();
+    setIsSpeakingSummary(false);
+
     // Synchronous user-gesture unlocks for mobile/Bluetooth Web Audio & Web Speech
     bellRef.current.unlock();
     voiceRef.current?.unlock();
@@ -685,7 +738,7 @@ export function App({
 
     if (sourceMode === 'replay' && videoRef.current && replayVideoUrl) {
       videoRef.current.currentTime = 0;
-      void videoRef.current.play?.().catch(() => {});
+      void Promise.resolve(videoRef.current.play?.()).catch(() => {});
     }
 
     const nowMs = getNow();
@@ -741,7 +794,7 @@ export function App({
     } else if (currentPhase === 'paused') {
       timer.resume(nowMs);
       if (sourceModeRef.current === 'replay') {
-        void videoRef.current?.play?.().catch(() => {});
+        void Promise.resolve(videoRef.current?.play?.()).catch(() => {});
       }
       const snap = timer.getSnapshot();
       commitHud({
@@ -821,6 +874,7 @@ export function App({
       return;
     }
     if (isSpeakingSummary) {
+      summarySpeechEpochRef.current += 1;
       voiceRef.current.stop();
       setIsSpeakingSummary(false);
       return;
@@ -829,16 +883,7 @@ export function App({
       return;
     }
     voiceRef.current.unlock();
-    setIsSpeakingSummary(true);
-    void voiceRef.current
-      .speak(summary.spokenText, {
-        persona: settings.voicePersona,
-        customEndpoint: settings.customVoiceEndpoint,
-      })
-      .catch(() => {})
-      .finally(() => {
-        setIsSpeakingSummary(false);
-      });
+    speakSummaryText(summary.spokenText, settings);
   };
 
   const isRoundRunning =

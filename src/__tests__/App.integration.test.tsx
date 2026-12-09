@@ -2,7 +2,9 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { SETTINGS_STORAGE_KEY } from '../core/settings';
-import type { VoiceAdapter } from '../core/types';
+import type { SummaryAdapter, VoiceAdapter } from '../core/types';
+import { PoseTracker } from '../runtime/poseTracker';
+import { RoundRecorder } from '../runtime/recorder';
 import { WebAudioBell } from '../runtime/webAudioBell';
 
 function createStubCanvas2dContext(): CanvasRenderingContext2D {
@@ -197,5 +199,204 @@ describe('Boxing Mate Vertical Slice Integration', () => {
 
     unmount();
     expect(revokeSpy).toHaveBeenCalledWith('blob:replay-2');
+  });
+
+  it('clears video.srcObject on Camera -> Replay switch and handles undefined video.play() safely', async () => {
+    const createSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => 'blob:replay-video');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    // Simulate jsdom default where play() returns undefined
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(
+      () => undefined as unknown as Promise<void>,
+    );
+
+    let trackStopped = false;
+    const fakeStream = {
+      getTracks: () => [
+        {
+          stop() {
+            trackStopped = true;
+          },
+        },
+      ],
+    } as unknown as MediaStream;
+
+    const originalMediaDevices = Object.getOwnPropertyDescriptor(
+      navigator,
+      'mediaDevices',
+    );
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue(fakeStream),
+      },
+    });
+
+    const poseTracker = new PoseTracker({
+      createLandmarker: async () => ({
+        detectForVideo: () => ({
+          landmarks: [],
+          worldLandmarks: [],
+          close() {},
+        }),
+        close() {},
+      }),
+    });
+    const initSpy = vi.spyOn(poseTracker, 'init');
+
+    try {
+      const { container } = render(<App poseTracker={poseTracker} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      const video = container.querySelector('video') as HTMLVideoElement;
+      expect(video.srcObject).toBe(fakeStream);
+      // play() returning undefined must NOT abort camera effect before poseTracker.init()
+      expect(initSpy).toHaveBeenCalledTimes(1);
+
+      // Switch Camera -> Replay and upload a video clip
+      fireEvent.click(screen.getByRole('tab', { name: 'Replay' }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+
+      expect(trackStopped).toBe(true);
+      expect(video.srcObject).toBeNull();
+
+      const fileInput = screen.getByLabelText('Upload round video');
+      const file = new File(['vid'], 'bag-work.mp4', { type: 'video/mp4' });
+      fireEvent.change(fileInput, { target: { files: [file] } });
+
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(video.getAttribute('src')).toBe('blob:replay-video');
+      expect(video.srcObject).toBeNull();
+    } finally {
+      if (originalMediaDevices) {
+        Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).mediaDevices;
+      }
+    }
+  });
+
+  it('guards SummaryModal speech toggle against stale speak() settlement and falls back cleanly if SummaryAdapter rejects', async () => {
+    const speakResolvers: Array<() => void> = [];
+    const fakeVoice: VoiceAdapter = {
+      id: 'deferred-voice',
+      isSupported: () => true,
+      unlock() {},
+      speak() {
+        return new Promise<void>((resolve) => {
+          speakResolvers.push(resolve);
+        });
+      },
+      stop() {},
+    };
+
+    const failingSummaryAdapter: SummaryAdapter = {
+      id: 'broken-llm',
+      async generateSummary() {
+        throw new Error('Backend 500');
+      },
+    };
+
+    render(
+      <App
+        voiceAdapterFactory={() => fakeVoice}
+        summaryAdapter={failingSummaryAdapter}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Demo' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    expect(screen.getByText('ACTIVE')).toBeInTheDocument();
+
+    // End round with failing SummaryAdapter -> falls back to DeterministicSummaryAdapter
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'End Round' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Stop Audio' })).toBeInTheDocument();
+
+    // User clicks Stop Audio, then Replay Breakdown while speak1 is still unresolved
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Audio' }));
+    expect(
+      screen.getByRole('button', { name: 'Replay Breakdown' }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Replay Breakdown' }));
+    expect(screen.getByRole('button', { name: 'Stop Audio' })).toBeInTheDocument();
+    expect(speakResolvers).toHaveLength(2);
+
+    // Resolve stale speak1 -> Stop Audio MUST stay active for speak2!
+    await act(async () => {
+      speakResolvers[0]();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole('button', { name: 'Stop Audio' })).toBeInTheDocument();
+
+    // Resolve speak2 -> now flips back to Replay Breakdown
+    await act(async () => {
+      speakResolvers[1]();
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole('button', { name: 'Replay Breakdown' }),
+    ).toBeInTheDocument();
+  });
+
+  it('revokes recorded Blob URL if mode changes while recorder.stop() is pending in finalizeRound', async () => {
+    let resolveRecorderStop: ((url: string | null) => void) | null = null;
+    const revokedUrls: string[] = [];
+
+    const mockRecorder = new RoundRecorder({
+      urlApi: {
+        createObjectURL: () => 'blob:leaked-check',
+        revokeObjectURL: (url) => revokedUrls.push(url),
+      },
+    });
+    vi.spyOn(mockRecorder, 'stop').mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveRecorderStop = resolve;
+        }),
+    );
+    const recorderRevokeSpy = vi.spyOn(mockRecorder, 'revoke');
+    const urlRevokeSpy = vi
+      .spyOn(URL, 'revokeObjectURL')
+      .mockImplementation(() => {});
+
+    render(<App recorder={mockRecorder} />);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Demo' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+
+    // Click End Round -> finalizeRound awaits mockRecorder.stop()
+    fireEvent.click(screen.getByRole('button', { name: 'End Round' }));
+
+    // User switches to Replay mode before recorder.stop() settles
+    fireEvent.click(screen.getByRole('tab', { name: 'Replay' }));
+
+    await act(async () => {
+      resolveRecorderStop?.('blob:late-recording');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(recorderRevokeSpy).toHaveBeenCalled();
+    expect(urlRevokeSpy).toHaveBeenCalledWith('blob:late-recording');
   });
 });

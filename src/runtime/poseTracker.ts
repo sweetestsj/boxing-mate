@@ -288,6 +288,7 @@ export class PoseTracker {
       video.videoWidth <= 0 ||
       video.videoHeight <= 0 ||
       !Number.isFinite(timestampMs) ||
+      timestampMs < 0 ||
       timestampMs <= this.lastVideoTimestampMs
     ) {
       return null;

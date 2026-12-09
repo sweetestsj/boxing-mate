@@ -20,7 +20,10 @@ export interface RoundRecorderOptions {
   ) => MediaRecorderLike;
   isTypeSupported?: (mimeType: string) => boolean;
   urlApi?: UrlApiLike;
+  stopTimeoutMs?: number;
 }
+
+export const DEFAULT_RECORDER_STOP_TIMEOUT_MS = 3000;
 
 const PREFERRED_MIME_TYPES = [
   'video/webm;codecs=vp9,opus',
@@ -62,8 +65,8 @@ function defaultUrlApi(): UrlApiLike | null {
 }
 
 /**
- * Optional local round video recorder wrapping `MediaRecorder` with MIME fallback
- * and guaranteed ObjectURL cleanup on stop/revoke/dispose.
+ * Optional local round video recorder wrapping `MediaRecorder` with MIME fallback,
+ * bounded stop timeout, and guaranteed ObjectURL cleanup on stop/revoke/dispose.
  */
 export class RoundRecorder {
   private readonly createRecorderFn: (
@@ -72,12 +75,15 @@ export class RoundRecorder {
   ) => MediaRecorderLike;
   private readonly isTypeSupportedFn: (mimeType: string) => boolean;
   private readonly urlApi: UrlApiLike | null;
+  private readonly stopTimeoutMs: number;
 
   private recorder: MediaRecorderLike | null = null;
   private chunks: Blob[] = [];
   private activeMimeType = 'video/webm';
   private objectUrl: string | null = null;
   private stopPromise: Promise<string | null> | null = null;
+  private stopFinishFn: ((emitBlob: boolean) => void) | null = null;
+  private stopEpoch = 0;
   private disposed = false;
 
   constructor(options?: RoundRecorderOptions) {
@@ -86,6 +92,12 @@ export class RoundRecorder {
       options?.isTypeSupported ?? defaultIsTypeSupported;
     this.urlApi =
       options?.urlApi !== undefined ? options.urlApi : defaultUrlApi();
+    this.stopTimeoutMs =
+      typeof options?.stopTimeoutMs === 'number' &&
+      Number.isFinite(options.stopTimeoutMs) &&
+      options.stopTimeoutMs > 0
+        ? options.stopTimeoutMs
+        : DEFAULT_RECORDER_STOP_TIMEOUT_MS;
   }
 
   isSupported(): boolean {
@@ -161,20 +173,38 @@ export class RoundRecorder {
       return this.objectUrl;
     }
 
+    const myStopEpoch = ++this.stopEpoch;
+
     this.stopPromise = new Promise<string | null>((resolve) => {
       let settled = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
       const finish = (emitBlob: boolean) => {
         if (settled) {
           return;
         }
         settled = true;
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
         current.ondataavailable = null;
         current.onstop = null;
         current.onerror = null;
-        this.recorder = null;
+        if (this.recorder === current) {
+          this.recorder = null;
+        }
         this.stopPromise = null;
+        if (this.stopFinishFn === finish) {
+          this.stopFinishFn = null;
+        }
 
-        if (!emitBlob || this.disposed || !this.urlApi || this.chunks.length === 0) {
+        if (
+          !emitBlob ||
+          this.disposed ||
+          myStopEpoch !== this.stopEpoch ||
+          !this.urlApi ||
+          this.chunks.length === 0
+        ) {
           this.chunks = [];
           resolve(null);
           return;
@@ -183,7 +213,7 @@ export class RoundRecorder {
         try {
           const blob = new Blob(this.chunks, { type: this.activeMimeType });
           this.chunks = [];
-          this.revoke();
+          this.revokeCurrentUrl();
           this.objectUrl = this.urlApi.createObjectURL(blob);
           resolve(this.objectUrl);
         } catch {
@@ -192,6 +222,8 @@ export class RoundRecorder {
         }
       };
 
+      this.stopFinishFn = finish;
+      timeoutHandle = setTimeout(() => finish(false), this.stopTimeoutMs);
       current.onstop = () => finish(true);
       current.onerror = () => finish(false);
 
@@ -205,7 +237,7 @@ export class RoundRecorder {
     return this.stopPromise;
   }
 
-  revoke(): void {
+  private revokeCurrentUrl(): void {
     if (this.objectUrl && this.urlApi) {
       const urlToRevoke = this.objectUrl;
       this.objectUrl = null;
@@ -219,9 +251,21 @@ export class RoundRecorder {
     }
   }
 
+  revoke(): void {
+    this.stopEpoch += 1;
+    if (this.stopFinishFn) {
+      this.stopFinishFn(false);
+    }
+    this.revokeCurrentUrl();
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.stopEpoch += 1;
     const current = this.recorder;
+    if (this.stopFinishFn) {
+      this.stopFinishFn(false);
+    }
     if (current && current.state !== 'inactive') {
       current.ondataavailable = null;
       current.onstop = null;
@@ -234,6 +278,6 @@ export class RoundRecorder {
     }
     this.recorder = null;
     this.chunks = [];
-    this.revoke();
+    this.revokeCurrentUrl();
   }
 }

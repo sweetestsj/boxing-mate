@@ -48,6 +48,7 @@ export class WakeLockManager {
   private disposed = false;
   private sentinel: WakeLockSentinelLike | null = null;
   private listenerAttached = false;
+  private requestEpoch = 0;
 
   constructor(options?: WakeLockManagerOptions) {
     this.wakeLockApi =
@@ -95,24 +96,37 @@ export class WakeLockManager {
       return false;
     }
 
+    const myEpoch = ++this.requestEpoch;
+
     try {
       const acquired = await this.wakeLockApi.request('screen');
-      if (this.disposed || !this.desiredActive) {
+      if (this.disposed || !this.desiredActive || myEpoch !== this.requestEpoch) {
         try {
           await acquired.release();
         } catch {
-          // Ignore release failure during teardown
+          // Ignore release failure during stale/teardown cleanup
         }
         return false;
       }
 
-      this.detachSentinelListeners();
+      const previous = this.sentinel;
+      if (previous && previous !== acquired) {
+        this.detachSentinelListeners();
+        try {
+          await previous.release();
+        } catch {
+          // Ignore previous release failure
+        }
+      }
+
       this.sentinel = acquired;
       this.sentinel.addEventListener?.('release', this.handleSentinelRelease);
       this.onStateChange?.(true);
       return true;
     } catch {
-      this.onStateChange?.(false);
+      if (myEpoch === this.requestEpoch) {
+        this.onStateChange?.(false);
+      }
       return false;
     }
   }
@@ -137,6 +151,7 @@ export class WakeLockManager {
 
   async release(): Promise<void> {
     this.desiredActive = false;
+    this.requestEpoch += 1;
     if (this.documentRef && this.listenerAttached) {
       this.documentRef.removeEventListener(
         'visibilitychange',
