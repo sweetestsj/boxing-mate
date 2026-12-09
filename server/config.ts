@@ -84,7 +84,9 @@ function stripQuotesAndComments(rawValue: string): string {
  */
 export function parseDotEnv(content: string): Record<string, string> {
   const parsed: Record<string, string> = {};
-  const lines = content.split(/\r?\n/);
+  const normalized =
+    content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  const lines = normalized.split(/\r?\n/);
 
   for (const rawLine of lines) {
     let line = rawLine.trim();
@@ -92,8 +94,8 @@ export function parseDotEnv(content: string): Record<string, string> {
       continue;
     }
 
-    if (line.startsWith('export ')) {
-      line = line.slice('export '.length).trim();
+    if (/^export\s+/.test(line)) {
+      line = line.replace(/^export\s+/, '').trim();
     }
 
     const eqIndex = line.indexOf('=');
@@ -148,6 +150,17 @@ export function loadEnvFile(
   return parsed;
 }
 
+const MAX_TIMER_TIMEOUT_MS = 2_147_483_647;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+function isUsableApiKey(key: string): boolean {
+  if (typeof key !== 'string') {
+    return false;
+  }
+  const trimmed = key.trim();
+  return trimmed !== '' && !CONTROL_CHAR_RE.test(trimmed);
+}
+
 function parsePort(raw: string | undefined): number | null {
   if (!raw || raw.trim() === '') {
     return null;
@@ -157,7 +170,7 @@ function parsePort(raw: string | undefined): number | null {
     return null;
   }
   const num = Number(trimmed);
-  if (!Number.isInteger(num) || num < 0 || num > 65535) {
+  if (!Number.isInteger(num) || num < 1 || num > 65535) {
     return null;
   }
   return num;
@@ -172,7 +185,10 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
     return fallback;
   }
   const num = Number(trimmed);
-  return Number.isInteger(num) && num > 0 ? num : fallback;
+  if (!Number.isInteger(num) || num <= 0) {
+    return fallback;
+  }
+  return Math.min(num, MAX_TIMER_TIMEOUT_MS);
 }
 
 function parseLlmProviderMode(raw: string | undefined): LlmProviderMode {
@@ -189,23 +205,26 @@ function parseLlmProviderMode(raw: string | undefined): LlmProviderMode {
 }
 
 export function resolveLlmStatus(config: ServerConfig): LlmStatus {
+  const hasGemini = isUsableApiKey(config.geminiApiKey);
+  const hasOpenAi = isUsableApiKey(config.openaiApiKey);
+
   if (config.llmProvider === 'none') {
     return { configured: false, provider: 'none' };
   }
   if (config.llmProvider === 'gemini') {
-    return config.geminiApiKey !== ''
+    return hasGemini
       ? { configured: true, provider: 'gemini' }
       : { configured: false, provider: 'none' };
   }
   if (config.llmProvider === 'openai') {
-    return config.openaiApiKey !== ''
+    return hasOpenAi
       ? { configured: true, provider: 'openai' }
       : { configured: false, provider: 'none' };
   }
-  if (config.geminiApiKey !== '') {
+  if (hasGemini) {
     return { configured: true, provider: 'gemini' };
   }
-  if (config.openaiApiKey !== '') {
+  if (hasOpenAi) {
     return { configured: true, provider: 'openai' };
   }
   return { configured: false, provider: 'none' };

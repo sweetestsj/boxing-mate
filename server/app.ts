@@ -5,9 +5,15 @@ import path from 'node:path';
 import {
   ROUND_DURATIONS_SECONDS,
   VOICE_PERSONA_IDS,
+  type CoachingCue,
   type CornermanSummary,
+  type CueCategory,
+  type CuePriority,
   type FetchLike,
+  type GuardDropEvent,
   type HeadMovementRating,
+  type PunchEvent,
+  type PunchSide,
   type RoundDurationSeconds,
   type RoundTelemetry,
   type SummaryRequest,
@@ -61,6 +67,30 @@ const HEAD_MOVEMENT_RATINGS: ReadonlySet<HeadMovementRating> = new Set([
   'high',
 ]);
 
+const PUNCH_SIDES: ReadonlySet<PunchSide> = new Set(['left', 'right']);
+const GUARD_DROP_SIDES: ReadonlySet<string> = new Set(['left', 'right', 'both']);
+const CUE_CATEGORIES: ReadonlySet<CueCategory> = new Set([
+  'pacing',
+  'guard',
+  'lull',
+  'head_movement',
+  'positive',
+]);
+const CUE_PRIORITIES: ReadonlySet<CuePriority> = new Set([
+  'low',
+  'medium',
+  'high',
+  'critical',
+]);
+
+const MAX_EVENT_ITEMS = 5000;
+const MAX_TIMESTAMP_MS = 1e15;
+const MAX_ELAPSED_SECONDS = 86_400;
+const MAX_COUNT = 100_000;
+const MAX_PPM = 10_000;
+const MAX_VARIANCE = 1000;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
 class PayloadTooLargeError extends Error {
   constructor() {
     super(`Request body exceeds ${MAX_SUMMARY_BODY_BYTES} bytes`);
@@ -81,39 +111,179 @@ function getOwn(record: Record<string, unknown>, key: string): unknown {
     : undefined;
 }
 
-function readOptionalNonNegativeNumber(
+function isFiniteInRange(
+  value: unknown,
+  minValue: number,
+  maxValue: number,
+): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= minValue &&
+    value <= maxValue
+  );
+}
+
+function readOptionalNumberInRange(
   record: Record<string, unknown>,
   key: string,
   fallback: number,
-  maxValue = Number.POSITIVE_INFINITY,
+  minValue: number,
+  maxValue: number,
 ): { ok: true; value: number } | { ok: false } {
   const raw = getOwn(record, key);
   if (raw === undefined) {
     return { ok: true, value: fallback };
   }
-  if (
-    typeof raw !== 'number' ||
-    !Number.isFinite(raw) ||
-    raw < 0 ||
-    raw > maxValue
-  ) {
+  if (!isFiniteInRange(raw, minValue, maxValue)) {
     return { ok: false };
   }
   return { ok: true, value: raw };
 }
 
-function readOptionalArray<T>(
+function readOptionalValidatedArray<T>(
   record: Record<string, unknown>,
   key: string,
+  validateItem: (item: unknown) => T | null,
 ): { ok: true; value: T[] } | { ok: false } {
   const raw = getOwn(record, key);
   if (raw === undefined) {
     return { ok: true, value: [] };
   }
-  if (!Array.isArray(raw)) {
+  if (!Array.isArray(raw) || raw.length > MAX_EVENT_ITEMS) {
     return { ok: false };
   }
-  return { ok: true, value: raw as T[] };
+  const validated: T[] = [];
+  for (const item of raw) {
+    const parsed = validateItem(item);
+    if (!parsed) {
+      return { ok: false };
+    }
+    validated.push(parsed);
+  }
+  return { ok: true, value: validated };
+}
+
+function validatePunchEvent(item: unknown): PunchEvent | null {
+  if (!isPlainRecord(item)) {
+    return null;
+  }
+  const timestampMs = getOwn(item, 'timestampMs');
+  const side = getOwn(item, 'side');
+  const peakVelocity = getOwn(item, 'peakVelocity');
+
+  if (
+    !isFiniteInRange(timestampMs, 0, MAX_TIMESTAMP_MS) ||
+    typeof side !== 'string' ||
+    !PUNCH_SIDES.has(side as PunchSide)
+  ) {
+    return null;
+  }
+  if (
+    peakVelocity !== undefined &&
+    !isFiniteInRange(peakVelocity, 0, MAX_COUNT)
+  ) {
+    return null;
+  }
+  return peakVelocity !== undefined
+    ? { timestampMs, side: side as PunchSide, peakVelocity }
+    : { timestampMs, side: side as PunchSide };
+}
+
+function validateGuardDropEvent(item: unknown): GuardDropEvent | null {
+  if (!isPlainRecord(item)) {
+    return null;
+  }
+  const timestampMs = getOwn(item, 'timestampMs');
+  const side = getOwn(item, 'side');
+  const durationMs = getOwn(item, 'durationMs');
+  const severity = getOwn(item, 'severity');
+
+  if (
+    !isFiniteInRange(timestampMs, 0, MAX_TIMESTAMP_MS) ||
+    typeof side !== 'string' ||
+    !GUARD_DROP_SIDES.has(side) ||
+    !isFiniteInRange(durationMs, 0, MAX_ELAPSED_SECONDS * 1000)
+  ) {
+    return null;
+  }
+  if (severity !== undefined && !isFiniteInRange(severity, 0, 1000)) {
+    return null;
+  }
+  return severity !== undefined
+    ? {
+        timestampMs,
+        side: side as PunchSide,
+        durationMs,
+        severity,
+      }
+    : {
+        timestampMs,
+        side: side as PunchSide,
+        durationMs,
+      };
+}
+
+function validateCoachingCue(item: unknown): CoachingCue | null {
+  if (!isPlainRecord(item)) {
+    return null;
+  }
+  const id = getOwn(item, 'id');
+  const category = getOwn(item, 'category');
+  const priority = getOwn(item, 'priority');
+  const text = getOwn(item, 'text');
+  const timestampMs = getOwn(item, 'timestampMs');
+  const issueKey = getOwn(item, 'issueKey');
+  const bypassGlobalCooldown = getOwn(item, 'bypassGlobalCooldown');
+
+  if (
+    typeof id !== 'string' ||
+    id.trim() === '' ||
+    id.length > 200 ||
+    CONTROL_CHAR_RE.test(id) ||
+    typeof category !== 'string' ||
+    !CUE_CATEGORIES.has(category as CueCategory) ||
+    typeof priority !== 'string' ||
+    !CUE_PRIORITIES.has(priority as CuePriority) ||
+    typeof text !== 'string' ||
+    text.trim() === '' ||
+    text.length > 500 ||
+    CONTROL_CHAR_RE.test(text) ||
+    !isFiniteInRange(timestampMs, 0, MAX_TIMESTAMP_MS)
+  ) {
+    return null;
+  }
+
+  if (
+    issueKey !== undefined &&
+    (typeof issueKey !== 'string' ||
+      issueKey.length > 200 ||
+      CONTROL_CHAR_RE.test(issueKey))
+  ) {
+    return null;
+  }
+
+  if (
+    bypassGlobalCooldown !== undefined &&
+    typeof bypassGlobalCooldown !== 'boolean'
+  ) {
+    return null;
+  }
+
+  const cue: CoachingCue = {
+    id,
+    category: category as CueCategory,
+    priority: priority as CuePriority,
+    text,
+    timestampMs,
+  };
+  if (issueKey !== undefined) {
+    cue.issueKey = issueKey;
+  }
+  if (bypassGlobalCooldown !== undefined) {
+    cue.bypassGlobalCooldown = bypassGlobalCooldown;
+  }
+  return cue;
 }
 
 function validateSummaryRequest(
@@ -150,77 +320,110 @@ function validateSummaryRequest(
     };
   }
 
-  const elapsedSeconds = readOptionalNonNegativeNumber(
+  const elapsedSeconds = readOptionalNumberInRange(
     rawTelemetry,
     'elapsedSeconds',
     0,
+    0,
+    MAX_ELAPSED_SECONDS,
   );
-  const totalPunches = readOptionalNonNegativeNumber(
+  const totalPunches = readOptionalNumberInRange(
     rawTelemetry,
     'totalPunches',
     0,
+    0,
+    MAX_COUNT,
   );
-  const leftPunches = readOptionalNonNegativeNumber(
+  const leftPunches = readOptionalNumberInRange(
     rawTelemetry,
     'leftPunches',
     0,
+    0,
+    MAX_COUNT,
   );
-  const rightPunches = readOptionalNonNegativeNumber(
+  const rightPunches = readOptionalNumberInRange(
     rawTelemetry,
     'rightPunches',
     0,
+    0,
+    MAX_COUNT,
   );
-  const punchesPerMinute = readOptionalNonNegativeNumber(
+  const punchesPerMinute = readOptionalNumberInRange(
     rawTelemetry,
     'punchesPerMinute',
     0,
+    0,
+    MAX_PPM,
   );
-  const earlyHalfPpm = readOptionalNonNegativeNumber(
+  const earlyHalfPpm = readOptionalNumberInRange(
     rawTelemetry,
     'earlyHalfPpm',
     0,
+    0,
+    MAX_PPM,
   );
-  const lateHalfPpm = readOptionalNonNegativeNumber(
+  const lateHalfPpm = readOptionalNumberInRange(
     rawTelemetry,
     'lateHalfPpm',
     0,
+    0,
+    MAX_PPM,
   );
-  const paceDropOffPercent = readOptionalNonNegativeNumber(
+  const paceDropOffPercent = readOptionalNumberInRange(
     rawTelemetry,
     'paceDropOffPercent',
     0,
+    -1000,
+    1000,
   );
-  const guardDisciplinePercent = readOptionalNonNegativeNumber(
+  const guardDisciplinePercent = readOptionalNumberInRange(
     rawTelemetry,
     'guardDisciplinePercent',
     100,
+    0,
     100,
   );
-  const guardDropCount = readOptionalNonNegativeNumber(
+  const guardDropCount = readOptionalNumberInRange(
     rawTelemetry,
     'guardDropCount',
     0,
+    0,
+    MAX_COUNT,
   );
-  const leftGuardDropCount = readOptionalNonNegativeNumber(
+  const leftGuardDropCount = readOptionalNumberInRange(
     rawTelemetry,
     'leftGuardDropCount',
     0,
+    0,
+    MAX_COUNT,
   );
-  const rightGuardDropCount = readOptionalNonNegativeNumber(
+  const rightGuardDropCount = readOptionalNumberInRange(
     rawTelemetry,
     'rightGuardDropCount',
     0,
+    0,
+    MAX_COUNT,
   );
-  const lullCount = readOptionalNonNegativeNumber(rawTelemetry, 'lullCount', 0);
-  const longestLullSeconds = readOptionalNonNegativeNumber(
+  const lullCount = readOptionalNumberInRange(
+    rawTelemetry,
+    'lullCount',
+    0,
+    0,
+    MAX_COUNT,
+  );
+  const longestLullSeconds = readOptionalNumberInRange(
     rawTelemetry,
     'longestLullSeconds',
     0,
+    0,
+    MAX_ELAPSED_SECONDS,
   );
-  const headMovementVariance = readOptionalNonNegativeNumber(
+  const headMovementVariance = readOptionalNumberInRange(
     rawTelemetry,
     'headMovementVariance',
     0,
+    0,
+    MAX_VARIANCE,
   );
 
   if (
@@ -240,7 +443,7 @@ function validateSummaryRequest(
     !longestLullSeconds.ok ||
     !headMovementVariance.ok
   ) {
-    return { ok: false, error: 'Invalid numeric field in telemetry.' };
+    return { ok: false, error: 'Invalid or out-of-range numeric field in telemetry.' };
   }
 
   const rawHeadMovement = getOwn(rawTelemetry, 'headMovementRating');
@@ -255,16 +458,21 @@ function validateSummaryRequest(
     headMovementRating = rawHeadMovement as HeadMovementRating;
   }
 
-  const punchEvents = readOptionalArray<RoundTelemetry['punchEvents'][number]>(
+  const punchEvents = readOptionalValidatedArray(
     rawTelemetry,
     'punchEvents',
+    validatePunchEvent,
   );
-  const guardDropEvents = readOptionalArray<
-    RoundTelemetry['guardDropEvents'][number]
-  >(rawTelemetry, 'guardDropEvents');
-  const cuesDelivered = readOptionalArray<
-    RoundTelemetry['cuesDelivered'][number]
-  >(rawTelemetry, 'cuesDelivered');
+  const guardDropEvents = readOptionalValidatedArray(
+    rawTelemetry,
+    'guardDropEvents',
+    validateGuardDropEvent,
+  );
+  const cuesDelivered = readOptionalValidatedArray(
+    rawTelemetry,
+    'cuesDelivered',
+    validateCoachingCue,
+  );
 
   if (!punchEvents.ok || !guardDropEvents.ok || !cuesDelivered.ok) {
     return { ok: false, error: 'Invalid event array in telemetry.' };
@@ -332,6 +540,26 @@ function sendJson(
   }
 }
 
+function drainOversizedRequestSafely(req: IncomingMessage): void {
+  const ignoreError = (): void => {};
+  req.on('error', ignoreError);
+  req.resume();
+  if (!req.complete) {
+    const cleanupTimer = setTimeout(() => {
+      if (!req.destroyed) {
+        req.destroy();
+      }
+    }, 2000);
+    cleanupTimer.unref();
+    const clearCleanup = (): void => {
+      clearTimeout(cleanupTimer);
+      req.removeListener('error', ignoreError);
+    };
+    req.once('end', clearCleanup);
+    req.once('close', clearCleanup);
+  }
+}
+
 async function readRequestBody(req: IncomingMessage): Promise<string> {
   const contentLengthHeader = req.headers['content-length'];
   if (typeof contentLengthHeader === 'string') {
@@ -340,7 +568,7 @@ async function readRequestBody(req: IncomingMessage): Promise<string> {
       Number.isFinite(declaredLength) &&
       declaredLength > MAX_SUMMARY_BODY_BYTES
     ) {
-      req.resume();
+      drainOversizedRequestSafely(req);
       throw new PayloadTooLargeError();
     }
   }
@@ -348,36 +576,45 @@ async function readRequestBody(req: IncomingMessage): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let totalBytes = 0;
-    let tooLarge = false;
+    let settled = false;
 
-    req.on('data', (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string): void => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > MAX_SUMMARY_BODY_BYTES) {
-        tooLarge = true;
-        chunks.length = 0;
-        if (totalBytes > MAX_SUMMARY_BODY_BYTES * 16) {
-          req.destroy();
+        if (!settled) {
+          settled = true;
+          chunks.length = 0;
+          req.removeListener('data', onData);
+          req.removeListener('end', onEnd);
+          req.removeListener('error', onError);
+          drainOversizedRequestSafely(req);
           reject(new PayloadTooLargeError());
         }
         return;
       }
-      if (!tooLarge) {
-        chunks.push(buf);
-      }
-    });
+      chunks.push(buf);
+    };
 
-    req.on('end', () => {
-      if (tooLarge) {
-        reject(new PayloadTooLargeError());
+    const onEnd = (): void => {
+      if (settled) {
         return;
       }
+      settled = true;
       resolve(Buffer.concat(chunks).toString('utf8'));
-    });
+    };
 
-    req.on('error', (err) => {
+    const onError = (err: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       reject(err);
-    });
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
@@ -623,10 +860,18 @@ export function createBoxingMateServer(
   const server = http.createServer((req, res) => {
     void (async () => {
       const rawUrl = req.url ?? '/';
+      if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+        sendJson(res, 400, { error: 'Bad Request' });
+        return;
+      }
       let parsedUrl: URL;
       try {
         parsedUrl = new URL(rawUrl, 'http://127.0.0.1');
       } catch {
+        sendJson(res, 400, { error: 'Bad Request' });
+        return;
+      }
+      if (parsedUrl.origin !== 'http://127.0.0.1') {
         sendJson(res, 400, { error: 'Bad Request' });
         return;
       }

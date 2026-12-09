@@ -441,4 +441,49 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it('always posts round summaries to /api/summary even when customVoiceEndpoint is configured in settings', async () => {
+    localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        roundDurationSeconds: 60,
+        voicePersona: 'default_male',
+        customVoiceEndpoint: 'https://tts.example.com/speak',
+        demoMode: true,
+        voiceEnabled: false,
+      }),
+    );
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        headline: 'Canonical Summary Endpoint Used',
+        spokenText: 'Round finished cleanly.',
+        strengths: ['Consistent jab'],
+        improvements: ['Tighten guard'],
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'End Round' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/summary');
+    expect(fetchMock.mock.calls[0][0]).not.toBe(
+      'https://tts.example.com/speak',
+    );
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
 });

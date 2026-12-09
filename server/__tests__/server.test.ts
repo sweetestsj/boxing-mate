@@ -156,9 +156,36 @@ describe('server/config (.env & ServerConfig)', () => {
     const devConfig = loadServerConfig({
       cwd: tempDir,
       loadDotEnv: false,
-      env: { BOXING_MATE_API_DEV: '1' },
+      env: { BOXING_MATE_API_DEV: '1', PORT: '0' },
     });
     expect(devConfig.port).toBe(DEV_API_PORT);
+
+    const portZeroProdConfig = loadServerConfig({
+      cwd: tempDir,
+      loadDotEnv: false,
+      env: { PORT: '0', BOXING_MATE_PORT: '0', LLM_TIMEOUT_MS: '3000000000' },
+    });
+    expect(portZeroProdConfig.port).toBe(CANONICAL_PORT);
+    expect(portZeroProdConfig.llmTimeoutMs).toBe(2_147_483_647);
+
+    const bomAndTabParsed = parseDotEnv(
+      '\uFEFFHOST=0.0.0.0\nexport\tGEMINI_API_KEY="tab-key"\n',
+    );
+    expect(bomAndTabParsed).toEqual({
+      HOST: '0.0.0.0',
+      GEMINI_API_KEY: 'tab-key',
+    });
+
+    expect(
+      resolveLlmStatus({
+        ...prodConfig,
+        geminiApiKey: '   ',
+        openaiApiKey: 'bad\r\nkey',
+      }),
+    ).toEqual({
+      configured: false,
+      provider: 'none',
+    });
 
     expect(resolveLlmStatus(prodConfig)).toEqual({
       configured: true,
@@ -584,6 +611,140 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     });
     expect(resBadMetric.status).toBe(400);
 
+    // Oversized 1.5MB chunked stream via fetch (ReadableStream without Content-Length) -> 413 without ECONNRESET
+    const stream15Mb = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode('a'.repeat(32_768));
+        for (let i = 0; i < 48; i += 1) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const fetch15MbRes = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: stream15Mb,
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' });
+    expect(fetch15MbRes.status).toBe(413);
+
+    // Oversized 1.5MB chunked http.request -> 413 without ECONNRESET
+    const chunkedHttpRes = await new Promise<{ statusCode: number }>(
+      (resolve, reject) => {
+        const req = http.request(
+          {
+            host,
+            port,
+            method: 'POST',
+            path: '/api/summary',
+            headers: {
+              'Content-Type': 'application/json',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve({ statusCode: res.statusCode ?? 0 }));
+          },
+        );
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          // If server already responded 413 and closed after client read headers, ignore EPIPE on write if response resolved
+          reject(err);
+        });
+        const chunk = 'b'.repeat(32_768);
+        for (let i = 0; i < 48; i += 1) {
+          req.write(chunk);
+        }
+        req.end();
+      },
+    );
+    expect(chunkedHttpRes.statusCode).toBe(413);
+
+    // Out-of-range numeric telemetry (1e308, > 86400s, > 100k counts, > 100% guard, > 1000 paceDropOff) -> 400
+    for (const badTelemetry of [
+      { ...makeTelemetry(), elapsedSeconds: 1e308 },
+      { ...makeTelemetry(), elapsedSeconds: 90_000 },
+      { ...makeTelemetry(), totalPunches: 100_001 },
+      { ...makeTelemetry(), punchesPerMinute: 10_001 },
+      { ...makeTelemetry(), guardDisciplinePercent: 105 },
+      { ...makeTelemetry(), paceDropOffPercent: 1001 },
+      { ...makeTelemetry(), paceDropOffPercent: -1001 },
+      { ...makeTelemetry(), headMovementVariance: 1001 },
+    ]) {
+      const resRange = await fetch(`${baseUrl}/api/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: badTelemetry,
+        }),
+      });
+      expect(resRange.status).toBe(400);
+    }
+
+    // Invalid elements in punchEvents, guardDropEvents, cuesDelivered -> 400
+    for (const badEventsTelemetry of [
+      { ...makeTelemetry(), punchEvents: ['evil', null, { side: 'bad' }] },
+      {
+        ...makeTelemetry(),
+        punchEvents: [{ timestampMs: -1, side: 'left' }],
+      },
+      {
+        ...makeTelemetry(),
+        guardDropEvents: [{ timestampMs: 100, side: 'left', durationMs: -5 }],
+      },
+      {
+        ...makeTelemetry(),
+        guardDropEvents: [{ timestampMs: 100, side: 'chest', durationMs: 500 }],
+      },
+      {
+        ...makeTelemetry(),
+        cuesDelivered: [{ id: '', category: 'guard', priority: 'high', text: 'Up', timestampMs: 10 }],
+      },
+      {
+        ...makeTelemetry(),
+        cuesDelivered: [{ id: 'c1', category: 'invalid', priority: 'high', text: 'Up', timestampMs: 10 }],
+      },
+    ]) {
+      const resBadEvents = await fetch(`${baseUrl}/api/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: badEventsTelemetry,
+        }),
+      });
+      expect(resBadEvents.status).toBe(400);
+    }
+
+    // Valid event arrays (including guardDropEvents side: 'both' and negative paceDropOffPercent within -1000..1000) -> 200
+    const validWithEvents = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: {
+          ...makeTelemetry(),
+          paceDropOffPercent: -15,
+          punchEvents: [{ timestampMs: 1000, side: 'left', peakVelocity: 2.5 }],
+          guardDropEvents: [{ timestampMs: 2500, side: 'both', durationMs: 600 }],
+          cuesDelivered: [
+            {
+              id: 'cue-1',
+              category: 'guard',
+              priority: 'high',
+              text: 'Hands up!',
+              timestampMs: 2500,
+              issueKey: 'left_guard_drop',
+              bypassGlobalCooldown: false,
+            },
+          ],
+        },
+      }),
+    });
+    expect(validWithEvents.status).toBe(200);
+
     // Unsupported method
     const res405 = await fetch(`${baseUrl}/api/summary`, { method: 'GET' });
     expect(res405.status).toBe(405);
@@ -718,5 +879,21 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     const symlinkEscape = await fetch(`${baseUrl}/escape-link.txt`);
     expect(symlinkEscape.status).toBe(403);
     expect(await symlinkEscape.text()).not.toContain('TOP_SECRET_DATA');
+
+    // Protocol-relative // URLs and non-origin paths -> 400 Bad Request
+    for (const badPath of [
+      '//api/health',
+      '//assets/main.js',
+      '//evil.com/assets/main.js',
+      'http://evil.com/api/health',
+    ]) {
+      const protocolRelative = await sendRawHttpRequest({
+        host,
+        port,
+        method: 'GET',
+        path: badPath,
+      });
+      expect(protocolRelative.statusCode).toBe(400);
+    }
   });
 });

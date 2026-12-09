@@ -475,7 +475,6 @@ export function App({
           generated = await adapter.generateSummary({
             telemetry,
             persona: activeSettings.voicePersona,
-            customEndpoint: activeSettings.customVoiceEndpoint,
           });
         } catch {
           generated = await new DeterministicSummaryAdapter().generateSummary({
