@@ -20,7 +20,12 @@ import {
   resolveLlmStatus,
   resolveTtsStatus,
 } from '../config.js';
-import { MAX_TTS_AUDIO_BYTES, type TtsFetchLike } from '../tts.js';
+import {
+  MAX_TTS_AUDIO_BYTES,
+  synthesizeServerSpeech,
+  validateAudioContentType,
+  type TtsFetchLike,
+} from '../tts.js';
 
 function makeTelemetry(overrides: Partial<RoundTelemetry> = {}): RoundTelemetry {
   return {
@@ -1238,5 +1243,54 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       },
     );
     expect(resOversizedStream.status).toBe(502);
+
+    // Regression tests for tainted/malformed audio Content-Type headers
+    expect(validateAudioContentType('audio/mpeg; charset=binary')).toBe(
+      'audio/mpeg',
+    );
+    expect(validateAudioContentType('application/octet-stream')).toBe(
+      'application/octet-stream',
+    );
+    for (const badMime of [
+      'audio/mpeg\r\nSet-Cookie: x=1',
+      'audio/',
+      'audio/mpeg, text/html',
+      'audio/svg+xml',
+      'audio/mp3; charset=utf-8\nEvil: 1',
+    ]) {
+      expect(validateAudioContentType(badMime)).toBeNull();
+      await expect(
+        synthesizeServerSpeech(
+          { text: 'Test', persona: 'default_male' },
+          loadServerConfig({
+            loadDotEnv: false,
+            env: { TTS_PROVIDER: 'openai', OPENAI_API_KEY: 'sk-test' },
+          }),
+          async () => ({
+            ok: true,
+            status: 200,
+            headers: { 'content-type': badMime },
+            arrayBuffer: async () => new ArrayBuffer(8),
+          }),
+        ),
+      ).rejects.toThrow(/non-audio/i);
+
+      let currentMime = badMime;
+      const badMimeServer = await startServer({
+        config: { ttsProvider: 'openai', openaiApiKey: 'sk-test' },
+        ttsFetch: async () => ({
+          ok: true,
+          status: 200,
+          headers: { 'content-type': currentMime },
+          arrayBuffer: async () => new ArrayBuffer(8),
+        }),
+      });
+      const resBad = await fetch(`${badMimeServer.baseUrl}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Test', persona: 'default_male' }),
+      });
+      expect(resBad.status).toBe(502);
+    }
   });
 });

@@ -577,4 +577,57 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(spokenCalls[0].persona).toBe('old_school_cornerman');
     expect(spokenCalls[0].text.toLowerCase()).toContain('cooking');
   });
+
+  it('routes Auto + Custom Voice persona to Custom TTS Endpoint and hides endpoint input in Browser Only mode', async () => {
+    const ttsCalls: string[] = [];
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/health') {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      ttsCalls.push(input);
+      // Reject so HybridVoiceAdapter cleanly falls back without needing Web Audio decodeAudioData in jsdom
+      return { ok: false, status: 503, json: async () => ({}) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    // Default Auto + Default Male hides Custom TTS Endpoint
+    expect(screen.getByLabelText('Voice Backend')).toHaveValue('auto');
+    expect(
+      screen.queryByLabelText('Custom TTS Endpoint'),
+    ).not.toBeInTheDocument();
+
+    // Selecting Custom Voice while in Auto reveals Custom TTS Endpoint and routes Test Voice there
+    fireEvent.change(screen.getByLabelText('Voice Coach'), {
+      target: { value: 'custom' },
+    });
+    const endpointInput = screen.getByLabelText('Custom TTS Endpoint');
+    fireEvent.change(endpointInput, {
+      target: { value: 'https://my-tts.example.com/speak' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
+
+    // Switching Voice Backend to Browser Only hides Custom TTS Endpoint even with Custom Voice selected and skips HTTP
+    fireEvent.change(screen.getByLabelText('Voice Backend'), {
+      target: { value: 'browser' },
+    });
+    expect(
+      screen.queryByLabelText('Custom TTS Endpoint'),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
+  });
 });

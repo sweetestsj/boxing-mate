@@ -78,13 +78,29 @@ function readHeader(
   return null;
 }
 
-function validateAudioContentType(rawContentType: string | null): string | null {
-  if (!rawContentType) {
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const SAFE_AUDIO_MIME_RE = /^audio\/[a-z0-9][a-z0-9.+-]{0,63}$/;
+
+export function validateAudioContentType(
+  rawContentType: string | null,
+): string | null {
+  if (
+    typeof rawContentType !== 'string' ||
+    CONTROL_CHAR_RE.test(rawContentType)
+  ) {
     return null;
   }
-  const mime = rawContentType.split(';', 1)[0].trim().toLowerCase();
-  if (mime.startsWith('audio/') || mime === 'application/octet-stream') {
-    return mime;
+  const base = rawContentType.split(';', 1)[0].trim().toLowerCase();
+  if (
+    base === '' ||
+    base.includes(',') ||
+    /\s/.test(base) ||
+    base === 'audio/svg+xml'
+  ) {
+    return null;
+  }
+  if (base === 'application/octet-stream' || SAFE_AUDIO_MIME_RE.test(base)) {
+    return base;
   }
   return null;
 }

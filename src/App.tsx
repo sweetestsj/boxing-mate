@@ -1037,7 +1037,8 @@ export function App({
   };
 
   const showCustomEndpointInput =
-    settings.voiceBackend === 'custom' || settings.voicePersona === 'custom';
+    settings.voiceBackend === 'custom' ||
+    (settings.voiceBackend === 'auto' && settings.voicePersona === 'custom');
   const hasInvalidCustomEndpoint =
     showCustomEndpointInput &&
     settings.customVoiceEndpoint.trim() !== '' &&

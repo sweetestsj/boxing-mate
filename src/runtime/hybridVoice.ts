@@ -3,6 +3,7 @@ import type {
   FetchLike,
   VoiceAdapter,
   VoiceBackend,
+  VoicePersonaId,
   VoiceSpeakOptions,
 } from '../core/types';
 import { HttpTtsVoiceAdapter } from '../core/voice';
@@ -95,7 +96,8 @@ export class HybridVoiceAdapter implements VoiceAdapter {
   readonly id = 'hybrid';
 
   private readonly backend: VoiceBackend;
-  private readonly targetEndpoint: string;
+  private readonly defaultEndpoint: string;
+  private readonly customEndpoint: string;
   private readonly fetchFn?: FetchLike;
   private readonly timeoutMs?: number;
   private readonly maxAudioPlayWaitMs: number;
@@ -111,17 +113,12 @@ export class HybridVoiceAdapter implements VoiceAdapter {
 
   constructor(options?: HybridVoiceAdapterOptions) {
     this.backend = options?.backend ?? 'auto';
-    if (this.backend === 'browser') {
-      this.targetEndpoint = '';
-    } else if (this.backend === 'custom') {
-      this.targetEndpoint = sanitizeCustomVoiceEndpoint(
-        options?.customEndpoint ?? '',
-      );
-    } else {
-      this.targetEndpoint = sanitizeCustomVoiceEndpoint(
-        options?.endpoint ?? '/api/tts',
-      );
-    }
+    this.defaultEndpoint = sanitizeCustomVoiceEndpoint(
+      options?.endpoint ?? '/api/tts',
+    );
+    this.customEndpoint = sanitizeCustomVoiceEndpoint(
+      options?.customEndpoint ?? '',
+    );
 
     this.fetchFn = options?.fetch;
     this.timeoutMs = options?.timeoutMs;
@@ -141,9 +138,14 @@ export class HybridVoiceAdapter implements VoiceAdapter {
     if (this.disposed) {
       return false;
     }
+    const endpointConfigured =
+      this.backend === 'custom'
+        ? this.customEndpoint !== ''
+        : this.backend === 'auto'
+          ? this.defaultEndpoint !== '' || this.customEndpoint !== ''
+          : false;
     const httpAvailable =
-      this.backend !== 'browser' &&
-      this.targetEndpoint !== '' &&
+      endpointConfigured &&
       hasAudioContextSupport(this.createContext) &&
       (Boolean(this.fetchFn) || typeof globalThis.fetch === 'function');
     return httpAvailable || this.fallbackAdapter.isSupported();
@@ -201,18 +203,26 @@ export class HybridVoiceAdapter implements VoiceAdapter {
     }
   }
 
-  private resolveSpeakEndpoint(options?: VoiceSpeakOptions): string {
+  private resolveSpeakEndpoint(
+    persona?: VoicePersonaId,
+    overrideCustomEndpoint?: string,
+  ): string | null {
     if (this.backend === 'browser') {
-      return '';
+      return null;
     }
+    const cleanOverride = sanitizeCustomVoiceEndpoint(
+      overrideCustomEndpoint ?? '',
+    );
+    const cleanCustom =
+      cleanOverride !== '' ? cleanOverride : this.customEndpoint;
+
     if (this.backend === 'custom') {
-      if (this.targetEndpoint !== '') {
-        return this.targetEndpoint;
-      }
-      return sanitizeCustomVoiceEndpoint(options?.customEndpoint ?? '');
+      return cleanCustom !== '' ? cleanCustom : null;
     }
-    // 'auto' mode always targets the configured server /api/tts endpoint
-    return this.targetEndpoint;
+    if (persona === 'custom' && cleanCustom !== '') {
+      return cleanCustom;
+    }
+    return this.defaultEndpoint !== '' ? this.defaultEndpoint : null;
   }
 
   private async decodeAndPlay(
@@ -329,9 +339,12 @@ export class HybridVoiceAdapter implements VoiceAdapter {
     }
 
     const myGeneration = this.playbackGeneration;
-    const endpoint = this.resolveSpeakEndpoint(options);
+    const endpoint = this.resolveSpeakEndpoint(
+      options?.persona,
+      options?.customEndpoint,
+    );
 
-    if (this.backend !== 'browser' && endpoint !== '') {
+    if (endpoint !== null) {
       let playedHttpAudio = false;
       const httpAdapter = new HttpTtsVoiceAdapter({
         endpoint,

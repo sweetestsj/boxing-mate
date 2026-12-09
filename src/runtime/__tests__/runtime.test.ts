@@ -831,20 +831,53 @@ describe('HybridVoiceAdapter', () => {
       };
     };
 
-    // Browser mode skips HTTP TTS completely
+    // Browser mode skips HTTP TTS completely even when persona is 'custom' with customEndpoint
     const browserOnly = new HybridVoiceAdapter({
       backend: 'browser',
+      customEndpoint: 'https://tts.example.com/speak',
       fetch: fakeFetch,
       fallbackAdapter: fallbackRig.adapter,
       createAudioContext: () => audioRig.ctx,
     });
     await browserOnly.speak('Browser only cue', {
+      persona: 'custom',
       customEndpoint: 'https://tts.example.com/speak',
     });
     expect(fetchUrls).toEqual([]);
     expect(fallbackRig.calls).toEqual(['Browser only cue']);
 
-    // Custom mode posts to customEndpoint (never /api/tts)
+    // Auto mode routes persona === 'custom' to customEndpoint when valid, and default personas to /api/tts
+    const autoWithCustom = new HybridVoiceAdapter({
+      backend: 'auto',
+      customEndpoint: 'https://auto-custom.example.com/tts',
+      fetch: fakeFetch,
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+    const pAutoDefault = autoWithCustom.speak('Default persona cue', {
+      persona: 'default_male',
+    });
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(1);
+    });
+    audioRig.sources[0].onended?.();
+    await pAutoDefault;
+
+    const pAutoCustom = autoWithCustom.speak('Custom persona cue', {
+      persona: 'custom',
+    });
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(2);
+    });
+    audioRig.sources[1].onended?.();
+    await pAutoCustom;
+    expect(fetchUrls).toEqual([
+      '/api/tts',
+      'https://auto-custom.example.com/tts',
+    ]);
+
+    // Custom mode posts to customEndpoint (never /api/tts) for any persona
+    fetchUrls.length = 0;
     const customMode = new HybridVoiceAdapter({
       backend: 'custom',
       customEndpoint: 'https://custom-tts.example.com/v1/speak',
@@ -852,11 +885,13 @@ describe('HybridVoiceAdapter', () => {
       fallbackAdapter: fallbackRig.adapter,
       createAudioContext: () => audioRig.ctx,
     });
-    const p = customMode.speak('Custom voice test');
-    await vi.waitFor(() => {
-      expect(audioRig.sources).toHaveLength(1);
+    const p = customMode.speak('Custom voice test', {
+      persona: 'default_female',
     });
-    audioRig.sources[0].onended?.();
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(3);
+    });
+    audioRig.sources[2].onended?.();
     await p;
     expect(fetchUrls).toEqual(['https://custom-tts.example.com/v1/speak']);
   });
