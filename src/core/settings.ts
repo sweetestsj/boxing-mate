@@ -79,7 +79,7 @@ function isValidVoicePersona(value: unknown): value is VoicePersonaId {
   );
 }
 
-function sanitizeCustomVoiceEndpoint(value: unknown): string {
+export function sanitizeCustomVoiceEndpoint(value: unknown): string {
   if (typeof value !== 'string') {
     return DEFAULT_SETTINGS.customVoiceEndpoint;
   }
