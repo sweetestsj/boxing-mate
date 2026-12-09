@@ -355,4 +355,29 @@ describe('HttpLlmSummaryAdapter', () => {
     expect(Number.isFinite(summary.scorecard.elapsedSeconds)).toBe(true);
     expect(Number.isFinite(summary.scorecard.punchesPerMinute)).toBe(true);
   });
+
+  it('clamps extreme finite telemetry (1e308) so scorecard never overflows to Infinity or serializes null', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+    const extremeTelemetry = makeTelemetry({
+      elapsedSeconds: 1e308,
+      punchesPerMinute: 1e308,
+      paceDropOffPercent: 1e308,
+      totalPunches: 1e308,
+    });
+
+    const summary = await adapter.generateSummary({
+      telemetry: extremeTelemetry,
+      persona: 'default_male',
+    });
+
+    expect(Number.isFinite(summary.scorecard.elapsedSeconds)).toBe(true);
+    expect(Number.isFinite(summary.scorecard.punchesPerMinute)).toBe(true);
+    expect(Number.isFinite(summary.scorecard.paceDropOffPercent)).toBe(true);
+    expect(Number.isFinite(summary.scorecard.totalPunches)).toBe(true);
+
+    const parsed = JSON.parse(JSON.stringify(summary)) as typeof summary;
+    expect(typeof parsed.scorecard.elapsedSeconds).toBe('number');
+    expect(typeof parsed.scorecard.punchesPerMinute).toBe('number');
+    expect(typeof parsed.scorecard.paceDropOffPercent).toBe('number');
+  });
 });

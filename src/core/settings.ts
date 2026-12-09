@@ -3,7 +3,7 @@ import {
   VOICE_PERSONA_IDS,
   type RoundDurationSeconds,
   type VoicePersonaId,
-} from './types';
+} from './types.js';
 
 export const SETTINGS_VERSION = 1 as const;
 export const SETTINGS_STORAGE_KEY = 'boxing-mate:settings';

@@ -1,0 +1,899 @@
+// @vitest-environment node
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type {
+  CornermanSummary,
+  FetchLike,
+  RoundTelemetry,
+} from '../../src/core/types.js';
+import { createBoxingMateServer } from '../app.js';
+import {
+  CANONICAL_PORT,
+  DEV_API_PORT,
+  loadEnvFile,
+  loadServerConfig,
+  parseDotEnv,
+  resolveLlmStatus,
+} from '../config.js';
+
+function makeTelemetry(overrides: Partial<RoundTelemetry> = {}): RoundTelemetry {
+  return {
+    roundDurationSeconds: 180,
+    elapsedSeconds: 180,
+    totalPunches: 90,
+    leftPunches: 50,
+    rightPunches: 40,
+    punchEvents: [],
+    punchesPerMinute: 30,
+    earlyHalfPpm: 34,
+    lateHalfPpm: 26,
+    paceDropOffPercent: 23.5,
+    guardDisciplinePercent: 86,
+    guardDropCount: 2,
+    leftGuardDropCount: 1,
+    rightGuardDropCount: 1,
+    guardDropEvents: [],
+    lullCount: 1,
+    longestLullSeconds: 5.5,
+    headMovementVariance: 0.008,
+    headMovementRating: 'moderate',
+    cuesDelivered: [],
+    ...overrides,
+  };
+}
+
+function sendRawHttpRequest(options: {
+  host: string;
+  port: number;
+  method: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+}): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: options.host,
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+describe('server/config (.env & ServerConfig)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses .env entries, ignores comments/blank lines/unsafe keys, and strips quotes', () => {
+    const parsed = parseDotEnv(`
+      # Full-line comment
+      
+      GEMINI_API_KEY="AIza-double-quoted"
+      OPENAI_API_KEY='sk-single-quoted'
+      export LLM_PROVIDER=gemini # inline comment
+      EMPTY_VAL=""
+      UNQUOTED=hello_world
+      __proto__=polluted
+      constructor=bad
+      INVALID-KEY=skip
+    `);
+
+    expect(parsed).toEqual({
+      GEMINI_API_KEY: 'AIza-double-quoted',
+      OPENAI_API_KEY: 'sk-single-quoted',
+      LLM_PROVIDER: 'gemini',
+      EMPTY_VAL: '',
+      UNQUOTED: 'hello_world',
+    });
+    expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(
+      false,
+    );
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('does not overwrite existing env vars and selects port 5852 or 5853 for BOXING_MATE_API_DEV=1', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-env-'));
+    tempDirs.push(tempDir);
+    const envPath = path.join(tempDir, '.env');
+    await fs.writeFile(
+      envPath,
+      [
+        'GEMINI_API_KEY="from-dotenv"',
+        'OPENAI_API_KEY="openai-from-dotenv"',
+        'LLM_TIMEOUT_MS=5000',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const targetEnv: Record<string, string | undefined> = {
+      GEMINI_API_KEY: 'from-process-env',
+    };
+    loadEnvFile(envPath, targetEnv);
+    expect(targetEnv.GEMINI_API_KEY).toBe('from-process-env');
+    expect(targetEnv.OPENAI_API_KEY).toBe('openai-from-dotenv');
+
+    const prodConfig = loadServerConfig({
+      cwd: tempDir,
+      envPath,
+      env: { GEMINI_API_KEY: 'override-key' },
+    });
+    expect(prodConfig.host).toBe('127.0.0.1');
+    expect(prodConfig.port).toBe(CANONICAL_PORT);
+    expect(prodConfig.geminiApiKey).toBe('override-key');
+    expect(prodConfig.openaiApiKey).toBe('openai-from-dotenv');
+    expect(prodConfig.llmTimeoutMs).toBe(5000);
+    expect(prodConfig.geminiModel).toBe('gemini-2.5-flash');
+    expect(prodConfig.openaiModel).toBe('gpt-4o-mini');
+
+    const devConfig = loadServerConfig({
+      cwd: tempDir,
+      loadDotEnv: false,
+      env: { BOXING_MATE_API_DEV: '1', PORT: '0' },
+    });
+    expect(devConfig.port).toBe(DEV_API_PORT);
+
+    const portZeroProdConfig = loadServerConfig({
+      cwd: tempDir,
+      loadDotEnv: false,
+      env: { PORT: '0', BOXING_MATE_PORT: '0', LLM_TIMEOUT_MS: '3000000000' },
+    });
+    expect(portZeroProdConfig.port).toBe(CANONICAL_PORT);
+    expect(portZeroProdConfig.llmTimeoutMs).toBe(2_147_483_647);
+
+    const bomAndTabParsed = parseDotEnv(
+      '\uFEFFHOST=0.0.0.0\nexport\tGEMINI_API_KEY="tab-key"\n',
+    );
+    expect(bomAndTabParsed).toEqual({
+      HOST: '0.0.0.0',
+      GEMINI_API_KEY: 'tab-key',
+    });
+
+    expect(
+      resolveLlmStatus({
+        ...prodConfig,
+        geminiApiKey: '   ',
+        openaiApiKey: 'bad\r\nkey',
+      }),
+    ).toEqual({
+      configured: false,
+      provider: 'none',
+    });
+
+    expect(resolveLlmStatus(prodConfig)).toEqual({
+      configured: true,
+      provider: 'gemini',
+    });
+    expect(
+      resolveLlmStatus({
+        ...prodConfig,
+        geminiApiKey: '',
+        openaiApiKey: 'sk-123',
+      }),
+    ).toEqual({
+      configured: true,
+      provider: 'openai',
+    });
+    expect(
+      resolveLlmStatus({
+        ...prodConfig,
+        llmProvider: 'none',
+      }),
+    ).toEqual({
+      configured: false,
+      provider: 'none',
+    });
+  });
+});
+
+describe('Boxing Mate HTTP Server (real socket tests)', () => {
+  const activeServers: http.Server[] = [];
+  const tempDirs: string[] = [];
+
+  async function startServer(
+    options: Parameters<typeof createBoxingMateServer>[0],
+  ): Promise<{ server: http.Server; baseUrl: string; host: string; port: number }> {
+    const server = createBoxingMateServer({
+      ...options,
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        ...options?.config,
+      },
+    });
+    activeServers.push(server);
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.address() as AddressInfo;
+    return {
+      server,
+      host: '127.0.0.1',
+      port: addr.port,
+      baseUrl: `http://127.0.0.1:${addr.port}`,
+    };
+  }
+
+  afterEach(async () => {
+    for (const server of activeServers.splice(0)) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    for (const dir of tempDirs.splice(0)) {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serves /api/health without exposing API keys and enforces 405 on unsupported methods', async () => {
+    const { baseUrl, port } = await startServer({
+      config: {
+        llmProvider: 'auto',
+        geminiApiKey: 'AIzaSuperSecretKeyNeverLeak',
+        openaiApiKey: 'sk-OpenAiSecretNeverLeak',
+      },
+    });
+
+    const res = await fetch(`${baseUrl}/api/health`);
+    expect(res.status).toBe(200);
+    const bodyText = await res.text();
+    expect(bodyText).not.toContain('AIzaSuperSecretKeyNeverLeak');
+    expect(bodyText).not.toContain('sk-OpenAiSecretNeverLeak');
+
+    expect(JSON.parse(bodyText)).toEqual({
+      ok: true,
+      port,
+      llm: { configured: true, provider: 'gemini' },
+      tts: { configured: false, provider: 'none' },
+    });
+
+    const postHealth = await fetch(`${baseUrl}/api/health`, { method: 'POST' });
+    expect(postHealth.status).toBe(405);
+    expect(postHealth.headers.get('allow')).toBe('GET, HEAD');
+
+    const unknownApi = await fetch(`${baseUrl}/api/unknown-route`);
+    expect(unknownApi.status).toBe(404);
+  });
+
+  it('handles POST /api/summary via Gemini Flash with x-goog-api-key header and authoritative scorecard', async () => {
+    const calls: Array<{ url: string; headers?: Record<string, string>; body?: string }> =
+      [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      calls.push({ url, headers: init?.headers, body: init?.body });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      headline: 'Sharp Tempo & Tight Guard',
+                      spokenText:
+                        'Strong round with 90 punches and 86 percent guard discipline. Keep slipping after your right cross to finish stronger next round.',
+                      strengths: ['Consistent 30 PPM pace', 'Tight chin guard'],
+                      improvements: ['Slip off the center line after combos'],
+                      scorecard: { totalPunches: 9999, grade: 'F' },
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const { baseUrl } = await startServer({
+      config: {
+        llmProvider: 'gemini',
+        geminiApiKey: 'gemini-secret-header-only',
+        geminiModel: 'gemini-2.5-flash',
+      },
+      fetch: fakeFetch,
+    });
+
+    const telemetry = makeTelemetry();
+    const res = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ telemetry, persona: 'old_school_cornerman' }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    );
+    expect(calls[0].url).not.toContain('key=');
+    expect(calls[0].url).not.toContain('gemini-secret-header-only');
+    expect(calls[0].headers?.['x-goog-api-key']).toBe(
+      'gemini-secret-header-only',
+    );
+
+    const summary = (await res.json()) as CornermanSummary;
+    expect(summary.source).toBe('llm');
+    expect(summary.persona).toBe('old_school_cornerman');
+    expect(summary.headline).toBe('Sharp Tempo & Tight Guard');
+    // Scorecard remains authoritatively derived from telemetry
+    expect(summary.scorecard.totalPunches).toBe(90);
+    expect(summary.scorecard.leftPunches).toBe(50);
+    expect(summary.scorecard.rightPunches).toBe(40);
+    expect(summary.scorecard.grade).not.toBe('F');
+  });
+
+  it('handles POST /api/summary via OpenAI chat completions with Bearer auth', async () => {
+    const calls: Array<{ url: string; headers?: Record<string, string>; body?: string }> =
+      [];
+    const fakeFetch: FetchLike = async (url, init) => {
+      calls.push({ url, headers: init?.headers, body: init?.body });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content:
+                  '```json\n' +
+                  JSON.stringify({
+                    headline: 'Composed Technical Work',
+                    spokenText:
+                      'Clean three minute round totaling 90 punches with 86 percent guard discipline. Add subtle head movement after exiting the pocket.',
+                    strengths: ['Balanced left-right output'],
+                    improvements: ['Add exit slips after combinations'],
+                  }) +
+                  '\n```',
+              },
+            },
+          ],
+        }),
+      };
+    };
+
+    const { baseUrl } = await startServer({
+      config: {
+        llmProvider: 'openai',
+        openaiApiKey: 'sk-openai-test-key',
+        openaiModel: 'gpt-4o-mini',
+      },
+      fetch: fakeFetch,
+    });
+
+    const res = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        telemetry: makeTelemetry(),
+        persona: 'calm_technician',
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://api.openai.com/v1/chat/completions');
+    expect(calls[0].headers?.Authorization).toBe('Bearer sk-openai-test-key');
+
+    const summary = (await res.json()) as CornermanSummary;
+    expect(summary.source).toBe('llm');
+    expect(summary.persona).toBe('calm_technician');
+    expect(summary.headline).toBe('Composed Technical Work');
+    expect(summary.scorecard.totalPunches).toBe(90);
+  });
+
+  it('falls back cleanly to DeterministicSummaryAdapter when unconfigured, timed out, non-2xx, or malformed/unsafe', async () => {
+    const telemetry = makeTelemetry();
+
+    // 1. Unconfigured
+    const unconfigured = await startServer({
+      config: { llmProvider: 'none' },
+    });
+    const res1 = await fetch(`${unconfigured.baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ telemetry, persona: 'default_male' }),
+    });
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as CornermanSummary;
+    expect(body1.source).toBe('deterministic');
+    expect(body1.scorecard.totalPunches).toBe(90);
+
+    // 2. Timeout with AbortController signal triggered
+    let aborted = false;
+    const timedOut = await startServer({
+      config: {
+        llmProvider: 'gemini',
+        geminiApiKey: 'test-key',
+        llmTimeoutMs: 40,
+      },
+      fetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            aborted = true;
+            reject(new Error('Aborted'));
+          });
+        }),
+    });
+    const res2 = await fetch(`${timedOut.baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ telemetry, persona: 'default_female' }),
+    });
+    expect(res2.status).toBe(200);
+    expect(aborted).toBe(true);
+    expect(((await res2.json()) as CornermanSummary).source).toBe(
+      'deterministic',
+    );
+
+    // 3. Non-2xx response
+    const upstream500 = await startServer({
+      config: {
+        llmProvider: 'gemini',
+        geminiApiKey: 'test-key',
+      },
+      fetch: async () => ({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'Upstream down' }),
+      }),
+    });
+    const res3 = await fetch(`${upstream500.baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ telemetry, persona: 'default_male' }),
+    });
+    expect(res3.status).toBe(200);
+    expect(((await res3.json()) as CornermanSummary).source).toBe(
+      'deterministic',
+    );
+
+    // 4. Control characters / malformed LLM output -> rejected -> deterministic fallback
+    const badOutput = await startServer({
+      config: {
+        llmProvider: 'gemini',
+        geminiApiKey: 'test-key',
+      },
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      headline: 'Bad\u0000Control\x1b[31m',
+                      spokenText: 'Valid text',
+                      strengths: ['Fast hands'],
+                      improvements: ['Keep chin tucked'],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      }),
+    });
+    const res4 = await fetch(`${badOutput.baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ telemetry, persona: 'default_male' }),
+    });
+    expect(res4.status).toBe(200);
+    expect(((await res4.json()) as CornermanSummary).source).toBe(
+      'deterministic',
+    );
+
+    // 5. Over-length LLM output -> rejected -> deterministic fallback
+    const tooLong = await startServer({
+      config: {
+        llmProvider: 'openai',
+        openaiApiKey: 'test-key',
+      },
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  headline: 'H'.repeat(300),
+                  spokenText: 'Keep hands high.',
+                  strengths: ['Active'],
+                  improvements: ['Head movement'],
+                }),
+              },
+            },
+          ],
+        }),
+      }),
+    });
+    const res5 = await fetch(`${tooLong.baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ telemetry, persona: 'default_male' }),
+    });
+    expect(res5.status).toBe(200);
+    expect(((await res5.json()) as CornermanSummary).source).toBe(
+      'deterministic',
+    );
+  });
+
+  it('rejects oversized bodies (413), invalid JSON/schema (400), and wrong methods (405) on /api/summary', async () => {
+    const { baseUrl, host, port } = await startServer({
+      config: { llmProvider: 'none' },
+    });
+
+    // Oversized > 64KB
+    const oversized = JSON.stringify({
+      persona: 'default_male',
+      telemetry: makeTelemetry(),
+      pad: 'x'.repeat(66 * 1024),
+    });
+    const res413 = await sendRawHttpRequest({
+      host,
+      port,
+      method: 'POST',
+      path: '/api/summary',
+      headers: { 'Content-Type': 'application/json' },
+      body: oversized,
+    });
+    expect(res413.statusCode).toBe(413);
+
+    // Invalid JSON
+    const resBadJson = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    });
+    expect(resBadJson.status).toBe(400);
+
+    // Invalid persona
+    const resBadPersona = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'unknown_coach',
+        telemetry: makeTelemetry(),
+      }),
+    });
+    expect(resBadPersona.status).toBe(400);
+
+    // Invalid roundDurationSeconds
+    const resBadDuration = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: { ...makeTelemetry(), roundDurationSeconds: 45 },
+      }),
+    });
+    expect(resBadDuration.status).toBe(400);
+
+    // Invalid numeric telemetry field
+    const resBadMetric = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: { ...makeTelemetry(), totalPunches: -5 },
+      }),
+    });
+    expect(resBadMetric.status).toBe(400);
+
+    // Oversized 1.5MB chunked stream via fetch (ReadableStream without Content-Length) -> 413 without ECONNRESET
+    const stream15Mb = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode('a'.repeat(32_768));
+        for (let i = 0; i < 48; i += 1) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const fetch15MbRes = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: stream15Mb,
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' });
+    expect(fetch15MbRes.status).toBe(413);
+
+    // Oversized 1.5MB chunked http.request -> 413 without ECONNRESET
+    const chunkedHttpRes = await new Promise<{ statusCode: number }>(
+      (resolve, reject) => {
+        const req = http.request(
+          {
+            host,
+            port,
+            method: 'POST',
+            path: '/api/summary',
+            headers: {
+              'Content-Type': 'application/json',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve({ statusCode: res.statusCode ?? 0 }));
+          },
+        );
+        req.on('error', (err: NodeJS.ErrnoException) => {
+          // If server already responded 413 and closed after client read headers, ignore EPIPE on write if response resolved
+          reject(err);
+        });
+        const chunk = 'b'.repeat(32_768);
+        for (let i = 0; i < 48; i += 1) {
+          req.write(chunk);
+        }
+        req.end();
+      },
+    );
+    expect(chunkedHttpRes.statusCode).toBe(413);
+
+    // Out-of-range numeric telemetry (1e308, > 86400s, > 100k counts, > 100% guard, > 1000 paceDropOff) -> 400
+    for (const badTelemetry of [
+      { ...makeTelemetry(), elapsedSeconds: 1e308 },
+      { ...makeTelemetry(), elapsedSeconds: 90_000 },
+      { ...makeTelemetry(), totalPunches: 100_001 },
+      { ...makeTelemetry(), punchesPerMinute: 10_001 },
+      { ...makeTelemetry(), guardDisciplinePercent: 105 },
+      { ...makeTelemetry(), paceDropOffPercent: 1001 },
+      { ...makeTelemetry(), paceDropOffPercent: -1001 },
+      { ...makeTelemetry(), headMovementVariance: 1001 },
+    ]) {
+      const resRange = await fetch(`${baseUrl}/api/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: badTelemetry,
+        }),
+      });
+      expect(resRange.status).toBe(400);
+    }
+
+    // Invalid elements in punchEvents, guardDropEvents, cuesDelivered -> 400
+    for (const badEventsTelemetry of [
+      { ...makeTelemetry(), punchEvents: ['evil', null, { side: 'bad' }] },
+      {
+        ...makeTelemetry(),
+        punchEvents: [{ timestampMs: -1, side: 'left' }],
+      },
+      {
+        ...makeTelemetry(),
+        guardDropEvents: [{ timestampMs: 100, side: 'left', durationMs: -5 }],
+      },
+      {
+        ...makeTelemetry(),
+        guardDropEvents: [{ timestampMs: 100, side: 'chest', durationMs: 500 }],
+      },
+      {
+        ...makeTelemetry(),
+        cuesDelivered: [{ id: '', category: 'guard', priority: 'high', text: 'Up', timestampMs: 10 }],
+      },
+      {
+        ...makeTelemetry(),
+        cuesDelivered: [{ id: 'c1', category: 'invalid', priority: 'high', text: 'Up', timestampMs: 10 }],
+      },
+    ]) {
+      const resBadEvents = await fetch(`${baseUrl}/api/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: badEventsTelemetry,
+        }),
+      });
+      expect(resBadEvents.status).toBe(400);
+    }
+
+    // Valid event arrays (including guardDropEvents side: 'both' and negative paceDropOffPercent within -1000..1000) -> 200
+    const validWithEvents = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: {
+          ...makeTelemetry(),
+          paceDropOffPercent: -15,
+          punchEvents: [{ timestampMs: 1000, side: 'left', peakVelocity: 2.5 }],
+          guardDropEvents: [{ timestampMs: 2500, side: 'both', durationMs: 600 }],
+          cuesDelivered: [
+            {
+              id: 'cue-1',
+              category: 'guard',
+              priority: 'high',
+              text: 'Hands up!',
+              timestampMs: 2500,
+              issueKey: 'left_guard_drop',
+              bypassGlobalCooldown: false,
+            },
+          ],
+        },
+      }),
+    });
+    expect(validWithEvents.status).toBe(200);
+
+    // Unsupported method
+    const res405 = await fetch(`${baseUrl}/api/summary`, { method: 'GET' });
+    expect(res405.status).toBe(405);
+    expect(res405.headers.get('allow')).toBe('POST');
+  });
+
+  it('serves static dist/ assets with proper MIME types, SPA fallback, and blocks path traversal and symlink escapes', async () => {
+    const sandboxDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-static-'));
+    tempDirs.push(sandboxDir);
+
+    const distDir = path.join(sandboxDir, 'dist');
+    const outsideSecret = path.join(sandboxDir, 'secret.txt');
+    await fs.mkdir(path.join(distDir, 'assets'), { recursive: true });
+    await fs.writeFile(outsideSecret, 'TOP_SECRET_DATA', 'utf8');
+    await fs.writeFile(
+      path.join(distDir, 'index.html'),
+      '<!doctype html><html><body>Boxing Mate SPA</body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(distDir, 'assets', 'main.js'),
+      'console.log("ok");',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(distDir, 'assets', 'style.css'),
+      'body { color: #fff; }',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(distDir, 'icon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(distDir, 'manifest.webmanifest'),
+      '{"name":"Boxing Mate"}',
+      'utf8',
+    );
+    await fs.writeFile(path.join(distDir, 'model.wasm'), 'wasm', 'utf8');
+    await fs.symlink(outsideSecret, path.join(distDir, 'escape-link.txt'));
+
+    const { baseUrl, host, port } = await startServer({
+      config: { distDir, llmProvider: 'none' },
+    });
+
+    // Root index.html
+    const indexRes = await fetch(`${baseUrl}/`);
+    expect(indexRes.status).toBe(200);
+    expect(indexRes.headers.get('content-type')).toContain('text/html');
+    expect(indexRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(await indexRes.text()).toContain('Boxing Mate SPA');
+
+    // MIME types
+    const jsRes = await fetch(`${baseUrl}/assets/main.js`);
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get('content-type')).toContain('application/javascript');
+
+    const headJsRes = await fetch(`${baseUrl}/assets/main.js`, {
+      method: 'HEAD',
+    });
+    expect(headJsRes.status).toBe(200);
+    expect(headJsRes.headers.get('content-type')).toContain(
+      'application/javascript',
+    );
+    expect(await headJsRes.text()).toBe('');
+
+    const cssRes = await fetch(`${baseUrl}/assets/style.css`);
+    expect(cssRes.headers.get('content-type')).toContain('text/css');
+
+    const svgRes = await fetch(`${baseUrl}/icon.svg`);
+    expect(svgRes.headers.get('content-type')).toContain('image/svg+xml');
+
+    const manifestRes = await fetch(`${baseUrl}/manifest.webmanifest`);
+    expect(manifestRes.headers.get('content-type')).toContain(
+      'application/manifest+json',
+    );
+
+    const wasmRes = await fetch(`${baseUrl}/model.wasm`);
+    expect(wasmRes.headers.get('content-type')).toContain('application/wasm');
+
+    // SPA fallback for client navigation routes
+    const spaRes = await fetch(`${baseUrl}/session/round-1`);
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get('content-type')).toContain('text/html');
+    expect(await spaRes.text()).toContain('Boxing Mate SPA');
+
+    // Missing asset with extension returns 404 (not SPA HTML)
+    const missingAssetRes = await fetch(`${baseUrl}/assets/missing.js`);
+    expect(missingAssetRes.status).toBe(404);
+
+    // Unsupported method on static route returns 405
+    const postStatic = await fetch(`${baseUrl}/`, { method: 'POST' });
+    expect(postStatic.status).toBe(405);
+
+    // Path traversal & NUL bytes & symlink escape blocked (using raw HTTP paths)
+    const dotDotRaw = await sendRawHttpRequest({
+      host,
+      port,
+      method: 'GET',
+      path: '/../secret.txt',
+    });
+    expect(dotDotRaw.statusCode).toBe(403);
+    expect(dotDotRaw.body).not.toContain('TOP_SECRET_DATA');
+
+    const encodedTraversal = await sendRawHttpRequest({
+      host,
+      port,
+      method: 'GET',
+      path: '/%2e%2e/secret.txt',
+    });
+    expect(encodedTraversal.statusCode).toBe(403);
+    expect(encodedTraversal.body).not.toContain('TOP_SECRET_DATA');
+
+    const encodedSlashTraversal = await sendRawHttpRequest({
+      host,
+      port,
+      method: 'GET',
+      path: '/%2e%2e%2fsecret.txt',
+    });
+    expect(encodedSlashTraversal.statusCode).toBe(403);
+    expect(encodedSlashTraversal.body).not.toContain('TOP_SECRET_DATA');
+
+    const nulByte = await sendRawHttpRequest({
+      host,
+      port,
+      method: 'GET',
+      path: '/index.html%00.js',
+    });
+    expect(nulByte.statusCode).toBe(400);
+
+    const symlinkEscape = await fetch(`${baseUrl}/escape-link.txt`);
+    expect(symlinkEscape.status).toBe(403);
+    expect(await symlinkEscape.text()).not.toContain('TOP_SECRET_DATA');
+
+    // Protocol-relative // URLs and non-origin paths -> 400 Bad Request
+    for (const badPath of [
+      '//api/health',
+      '//assets/main.js',
+      '//evil.com/assets/main.js',
+      'http://evil.com/api/health',
+    ]) {
+      const protocolRelative = await sendRawHttpRequest({
+        host,
+        port,
+        method: 'GET',
+        path: badPath,
+      });
+      expect(protocolRelative.statusCode).toBe(400);
+    }
+  });
+});

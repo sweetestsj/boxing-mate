@@ -2,7 +2,7 @@ import {
   ROUND_DURATIONS_SECONDS,
   type RoundDurationSeconds,
   type RoundPhase,
-} from './types';
+} from './types.js';
 
 export const DEFAULT_COUNTDOWN_MS = 3000;
 export const WARNING_30S_REMAINING_MS = 30_000;

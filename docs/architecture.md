@@ -42,15 +42,16 @@ Round Ended (timer 0:00 or early End Round)
 
 - Executes once when a round transitions to `'ended'`.
 - Consumes accumulated `RoundTelemetry` and returns a `CornermanSummary` containing a 15–25 second (~40–65 word) cornerman script (`spokenText`), strengths, focus improvements, and a structured `RoundScorecard`.
-- `HttpLlmSummaryAdapter` validates remote LLM payloads strictly, keeps telemetry metrics authoritative on the scorecard, and falls back seamlessly to `DeterministicSummaryAdapter` when unconfigured, offline, timed out, or malformed.
+- `App.tsx` defaults `summaryAdapter` to `HttpLlmSummaryAdapter({ endpoint: '/api/summary' })` (keeping `summaryAdapter` injectable for tests). `HttpLlmSummaryAdapter` validates remote LLM payloads strictly, keeps telemetry metrics authoritative on the scorecard, and falls back seamlessly to `DeterministicSummaryAdapter` when offline, unconfigured, timed out, or malformed.
 
-## Module Boundaries (`core` / `runtime` / `components`)
+## Module Boundaries (`core` / `runtime` / `components` / `server`)
 
 | Directory | Responsibility | Purity & Environment Rules |
 | --- | --- | --- |
-| `src/core/` | Domain types, settings migration, round timer, heuristics analyzer, cue scheduler, voice personas/HTTP TTS, summary adapters | **Pure TypeScript only.** Zero imports from `react`, `window`, `document`, MediaPipe runtime, or DOM APIs. Verified under Vitest `--environment node`. |
+| `src/core/` | Domain types, settings migration, round timer, heuristics analyzer, cue scheduler, voice personas/HTTP TTS, summary adapters | **Pure TypeScript only.** Zero imports from `react`, `window`, `document`, MediaPipe runtime, or DOM APIs. Uses `.js` relative import extensions so both Vite (`bundler`) and Node (`NodeNext`) compile cleanly. Verified under Vitest `--environment node`. |
 | `src/runtime/` | Browser I/O adapters: camera & MediaPipe `PoseLandmarker`, `DemoPoseGenerator`, `WebSpeechVoiceAdapter`, `WebAudioBell`, `WakeLockManager`, `RoundRecorder` | Encapsulates browser APIs, gesture audio/speech unlocks, ObjectURL lifecycles, and safe feature-detection fallbacks. |
 | `src/components/` & `src/App.tsx` | Mobile portrait UI (`CameraStage`, `SummaryModal`), hand-wrap-friendly controls, HUD, rAF orchestration | Thin presentation layer wiring `src/runtime/` streams into `src/core/` state with full unmount cleanup. |
+| `server/` | Zero-dependency Node HTTP server (`config.ts`, `llmSummary.ts`, `app.ts`, `index.ts`) | **Node ESM (`NodeNext`) only, zero npm runtime dependencies.** Compiles with shared `src/core/` via `tsconfig.server.json` to `dist-server/`. Never imports browser/DOM modules. |
 
 ## Core Modules (`src/core/`)
 
@@ -112,3 +113,31 @@ Round Ended (timer 0:00 or early End Round)
 
 - `index.html` configures `viewport-fit=cover`, `theme-color` (`#0b0d10`), Apple standalone web app metadata, and links `/manifest.webmanifest` and `/icon.svg`.
 - `public/manifest.webmanifest` sets `display: "standalone"`, `orientation: "portrait"`, and vector SVG icons for `"any"` and `"maskable"` purposes.
+
+## Server & Mac mini Tailscale Deployment (`server/`)
+
+### Canonical Port & Vite Tailscale Proxy (`vite.config.ts`)
+- Canonical port **`5852`** is derived deterministically from `1024 + (sha256('boxing-mate').readUInt16BE(0) % 8976)` (with **`5853`** used by the local dev API proxy when `BOXING_MATE_API_DEV=1`).
+- `vite.config.ts` binds both `server` and `preview` to `127.0.0.1:5852` (`strictPort: true`, `allowedHosts: ['.ts.net']`) and proxies `/api` to `http://127.0.0.1:5853`.
+
+### Zero-Dependency Node HTTP Server (`server/`)
+- Compiled cleanly alongside shared `src/core/` via `tsconfig.server.json` (`ES2022` / `NodeNext` strict ESM) into `dist-server/`.
+- **`server/config.ts`**: Minimal, dependency-free `.env` parser (strips optional UTF-8 BOM, ignores comments/blank lines, strips surrounding quotes, skips prototype-unsafe keys, never overwrites existing `process.env`) and typed `ServerConfig` (`host`, `port` validated in `1..65535` falling back to `5852`/`5853`, `distDir`, `llmProvider`, `geminiApiKey`, `geminiModel`, `openaiApiKey`, `openaiModel`, `llmTimeoutMs`).
+- **`server/llmSummary.ts`**: Calls **Gemini Flash** (`POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` with key in `x-goog-api-key` header — never in query string) or **OpenAI** (`POST https://api.openai.com/v1/chat/completions` with `Authorization: Bearer ...`) using an injectable `fetch` and `AbortController` bounded timeout. Strictly validates JSON responses (rejects ASCII control characters `[\u0000-\u001F\u007F]`, enforces length bounds), preserves the authoritative scorecard from `DeterministicSummaryAdapter`, and falls back seamlessly to `DeterministicSummaryAdapter` whenever unconfigured, timed out, non-2xx, or malformed.
+- **`server/app.ts` & `server/index.ts`**: Exports `createBoxingMateServer(options)` returning an `http.Server`:
+  - Rejects non-origin and protocol-relative `//` request targets (`400`) before URL parsing.
+  - `GET /api/health` -> `{ ok: true, port, llm: { configured, provider }, tts: { configured: false, provider: 'none' } }` (never exposes API keys).
+  - `POST /api/summary` -> enforces `64 * 1024` byte max body (`413` with safe stream draining for chunked/streaming bodies), rejects invalid JSON/schema/out-of-range telemetry or malformed event items (`400`), validates `SummaryRequest` (`telemetry`, `persona`, `roundDurationSeconds`), returns `200` `CornermanSummary`.
+  - Hardened static serving for `dist/` on `GET`/`HEAD` with strict path-traversal & symlink escape checks (`realpath` containment inside `distRoot`, rejecting NUL bytes, `..`, `%2e%2e`), proper MIME types (`.html`, `.js`, `.css`, `.svg`, `.webmanifest`, `.json`, `.wasm`, etc.), SPA fallback to `index.html` for navigation routes, `404` for unknown `/api/*` routes, and `405` for unsupported methods.
+
+### Running on Mac mini + Tailscale
+
+- **Option B (Vite HMR + API Proxy)**:
+  1. `npm run dev:server` (builds `dist-server/` and starts API server on `127.0.0.1:5853`)
+  2. `npm run dev` (starts Vite on `127.0.0.1:5852`, proxying `/api` to `:5853`)
+  3. `tailscale serve --bg 5852`
+- **Production (Single Process)**:
+  1. `npm run build` (runs dual `typecheck`, `vite build`, and `build:server`)
+  2. `npm start` (serves `dist/` + `/api/*` on `127.0.0.1:5852`)
+  3. `tailscale serve --bg 5852`
+

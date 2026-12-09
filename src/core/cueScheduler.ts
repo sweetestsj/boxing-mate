@@ -2,7 +2,7 @@ import {
   CUE_PRIORITY_RANK,
   type CoachingCue,
   type CueCategory,
-} from './types';
+} from './types.js';
 
 export const DEFAULT_GLOBAL_COOLDOWN_MS = 5500;
 export const DEFAULT_PER_ISSUE_COOLDOWN_MS = 12_000;

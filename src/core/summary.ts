@@ -1,4 +1,4 @@
-import { sanitizeCustomVoiceEndpoint } from './settings';
+import { sanitizeCustomVoiceEndpoint } from './settings.js';
 import type {
   CornermanSummary,
   FetchLike,
@@ -7,14 +7,22 @@ import type {
   SummaryAdapter,
   SummaryRequest,
   VoicePersonaId,
-} from './types';
+} from './types.js';
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const MAX_SAFE_TELEMETRY_NUMBER = 1_000_000;
 
 function safeNonNegative(value: number, fallback = 0): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? value
-    : fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return fallback;
+  }
+  return Math.min(value, MAX_SAFE_TELEMETRY_NUMBER);
+}
+
+function round1(value: number, fallback = 0): number {
+  const safe = safeNonNegative(value, fallback);
+  const scaled = safe * 10;
+  return Number.isFinite(scaled) ? Math.round(scaled) / 10 : safe;
 }
 
 function safePercent(value: number, fallback = 0): number {
@@ -89,20 +97,25 @@ function computeGrade(telemetry: RoundTelemetry): string {
 }
 
 function buildScorecard(telemetry: RoundTelemetry): RoundScorecard {
+  const headMovement =
+    telemetry.headMovementRating === 'high' ||
+    telemetry.headMovementRating === 'moderate' ||
+    telemetry.headMovementRating === 'low'
+      ? telemetry.headMovementRating
+      : 'low';
   return {
     roundDurationSeconds: telemetry.roundDurationSeconds,
-    elapsedSeconds: Math.round(safeNonNegative(telemetry.elapsedSeconds) * 10) / 10,
+    elapsedSeconds: round1(telemetry.elapsedSeconds),
     totalPunches: Math.round(safeNonNegative(telemetry.totalPunches)),
     leftPunches: Math.round(safeNonNegative(telemetry.leftPunches)),
     rightPunches: Math.round(safeNonNegative(telemetry.rightPunches)),
-    punchesPerMinute: Math.round(safeNonNegative(telemetry.punchesPerMinute) * 10) / 10,
+    punchesPerMinute: round1(telemetry.punchesPerMinute),
     guardDisciplinePercent:
       Math.round(safePercent(telemetry.guardDisciplinePercent, 100) * 10) / 10,
-    paceDropOffPercent:
-      Math.round(safeNonNegative(telemetry.paceDropOffPercent) * 10) / 10,
+    paceDropOffPercent: round1(telemetry.paceDropOffPercent),
     guardDrops: Math.round(safeNonNegative(telemetry.guardDropCount)),
     lulls: Math.round(safeNonNegative(telemetry.lullCount)),
-    headMovement: telemetry.headMovementRating,
+    headMovement,
     grade: computeGrade(telemetry),
   };
 }
