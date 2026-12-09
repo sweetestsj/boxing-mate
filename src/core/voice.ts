@@ -1,11 +1,11 @@
-import { sanitizeCustomVoiceEndpoint } from './settings';
+import { sanitizeCustomVoiceEndpoint } from './settings.js';
 import type {
   CoachingCue,
   FetchLike,
   VoiceAdapter,
   VoicePersonaId,
   VoiceSpeakOptions,
-} from './types';
+} from './types.js';
 
 export interface VoicePersonaDefinition {
   readonly id: VoicePersonaId;

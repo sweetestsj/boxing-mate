@@ -4,13 +4,16 @@
 
 | Command | Purpose |
 | --- | --- |
-| `npm run typecheck` | Run TypeScript strict type-checking (`tsc --noEmit`) with `noUnusedLocals` and `noUnusedParameters` |
-| `npm test` | Run all unit and component tests once (`vitest run`) |
+| `npm run typecheck` | Run TypeScript strict type-checking for both frontend/tests (`tsconfig.json`) and Node server (`tsconfig.server.json`) |
+| `npm test` | Run all unit, server HTTP, and React integration tests once (`vitest run`) |
 | `npx vitest run src/core/__tests__ --environment node` | Run all pure core tests in Node without DOM globals, verifying zero DOM coupling |
 | `npm run test:watch` | Run Vitest in interactive watch mode |
-| `npm run build` | Run typecheck and build production bundle (`tsc --noEmit && vite build`) |
-| `npm run dev` | Start Vite local development server |
-| `npm run preview` | Preview built production bundle locally |
+| `npm run build:server` | Compile `server/` and shared `src/core/` to `dist-server/` via `tsconfig.server.json` |
+| `npm run build` | Run dual `typecheck`, build Vite bundle (`dist/`), and compile Node server (`dist-server/`) |
+| `npm run dev` | Start Vite local development server (`127.0.0.1:5852`, proxies `/api` -> `127.0.0.1:5853`) |
+| `npm run dev:server` | Compile and run Node API server on `127.0.0.1:5853` (`BOXING_MATE_API_DEV=1`) for Vite proxy |
+| `npm start` | Start single-process production server (`dist/` + `/api/*` on `127.0.0.1:5852`) |
+| `npm run preview` | Preview built production bundle locally (`127.0.0.1:5852`) |
 
 ## Test Layers
 
@@ -32,16 +35,33 @@
    - `DemoPoseGenerator`: deterministic 33-landmark choreography driving punches, guard drop, and lull through the real `BoxingAnalyzer`.
    - `PoseTracker` & `requestCameraStream` & `drawPoseOverlay`: MediaPipe `PoseLandmarker` wrapper, monotonic timestamp check, init/permission error guidance, canvas overlay drawing.
 
-3. **Vertical Slice UI & Integration Tests (`src/__tests__/App.test.tsx`, `src/__tests__/App.integration.test.tsx`)**
+3. **Node HTTP Server Tests (`server/__tests__/server.test.ts`)**
+   - Executed in pure Node (`// @vitest-environment node`) with a real `http.Server` bound to ephemeral port `0` and temporary `distDir` fixtures.
+   - `.env` parsing & `ServerConfig`: comment/blank-line skipping, quote stripping, prototype-pollution protection, non-overwrite of existing `process.env`, `BOXING_MATE_API_DEV=1` port `5853` vs canonical `5852`.
+   - `GET /api/health`: verifies readiness payload without leaking configured API keys, plus `405` on unsupported methods and `404` on unknown `/api/*` routes.
+   - `POST /api/summary`: mocked Gemini Flash (`x-goog-api-key` header, never query string), mocked OpenAI (`Authorization: Bearer ...`), authoritative scorecard preservation, unconfigured fallback, `AbortController` timeout fallback, upstream non-2xx fallback, ASCII control-char and over-length rejection fallback, `413` oversized body (> 64KB), `400` invalid JSON/schema, `405` unsupported methods.
+   - Static serving & security: MIME types (`.html`, `.js`, `.css`, `.svg`, `.webmanifest`, `.wasm`), `HEAD` handling, SPA fallback to `index.html`, `404` for missing asset extensions, raw HTTP `../` and `%2e%2e` / `%2e%2e%2f` traversal blocking, NUL-byte `400` rejection, and `realpath` symlink escape `403` blocking.
+
+4. **Vertical Slice UI & Integration Tests (`src/__tests__/App.test.tsx`, `src/__tests__/App.integration.test.tsx`)**
    - Executed in Vitest with `jsdom`, `@testing-library/react`, and `@testing-library/jest-dom`.
-   - `App.integration.test.tsx` exercises the complete Demo Mode round lifecycle (`Start Round` -> synchronous audio/speech unlock -> 3s `HANDS UP` countdown -> active punches & live cues -> `Pause`/`Resume` -> `End Round` -> `SummaryModal` scorecard & spoken breakdown -> `Next Round` reset), countdown cancellation, and Replay Mode video `ObjectURL` cleanup—using the REAL `RoundTimer`, `BoxingAnalyzer`, `CueScheduler`, `DeterministicSummaryAdapter`, and `DemoPoseGenerator` without mocking `src/core/`.
+   - `App.integration.test.tsx` exercises the complete Demo Mode round lifecycle (`Start Round` -> synchronous audio/speech unlock -> 3s `HANDS UP` countdown -> active punches & live cues -> `Pause`/`Resume` -> `End Round` -> `SummaryModal` scorecard & spoken breakdown -> `Next Round` reset), countdown cancellation, and Replay Mode video `ObjectURL` cleanup—using the REAL `RoundTimer`, `BoxingAnalyzer`, `CueScheduler`, `DeterministicSummaryAdapter`, `HttpLlmSummaryAdapter`, and `DemoPoseGenerator` without mocking `src/core/`.
+
+## Mac mini + Tailscale Verification
+
+1. **Option B (Vite Dev + API Proxy)**:
+   - Terminal 1: `npm run dev:server` (check `curl http://127.0.0.1:5853/api/health`)
+   - Terminal 2: `npm run dev` (check `curl http://127.0.0.1:5852/api/health`)
+   - Terminal 3: `tailscale serve --bg 5852` and open `https://<mac-mini>.ts.net` on mobile.
+2. **Production Single-Process**:
+   - Run `npm run build && npm start`
+   - Verify `curl http://127.0.0.1:5852/api/health` and `tailscale serve --bg 5852`.
 
 ## Determinism & Hygiene Rules
 
-- **No core mocking**: Never mock `src/core/` modules when testing core logic or UI integration.
-- **Injectable clocks, timers, and browser adapters**: Use `vi.useFakeTimers()` + `vi.advanceTimersByTimeAsync(...)` for rAF/timer integration flows, explicit `timestampMs` in core unit tests, and injectable browser capability factories (`createAudioContext`, `synthesis`, `wakeLockApi`, `createRecorder`, `createLandmarker`, `FetchLike`) at `src/runtime/` boundaries.
-- **Adversarial & boundary coverage**: Cover `null`/`undefined`, wrong types, `NaN`/`Infinity`, subnormal durations, out-of-range values, non-monotonic timestamps, legacy schema migration, dangerous URL schemes, Proxy traps, storage exceptions, missing browser APIs, and ObjectURL cleanup.
-- **Clean state between tests**: Clear `localStorage` in `beforeEach`, restore `vi.useRealTimers()` / `vi.restoreAllMocks()` / `vi.unstubAllGlobals()` in `afterEach`, and rely on `cleanup()` in `src/test/setup.ts`.
+- **No core mocking**: Never mock `src/core/` modules when testing core logic, server endpoints, or UI integration.
+- **Injectable clocks, timers, and adapters**: Use `vi.useFakeTimers()` + `vi.advanceTimersByTimeAsync(...)` for rAF/timer integration flows, explicit `timestampMs` in core unit tests, injectable browser capability factories at `src/runtime/` boundaries, and injectable `FetchLike` + ephemeral port `0` in `server/__tests__/`.
+- **Adversarial & boundary coverage**: Cover `null`/`undefined`, wrong types, `NaN`/`Infinity`, subnormal durations, out-of-range values, non-monotonic timestamps, legacy schema migration, dangerous URL schemes, Proxy traps, storage exceptions, missing browser APIs, ObjectURL cleanup, oversized payloads, control characters, path traversal, and symlink escapes.
+- **Clean state between tests**: Clear `localStorage` in `beforeEach`, restore `vi.useRealTimers()` / `vi.restoreAllMocks()` / `vi.unstubAllGlobals()` in `afterEach`, close ephemeral HTTP servers and remove temp directories in `afterEach`, and rely on `cleanup()` in `src/test/setup.ts`.
 
 ## Continuous Integration
 

@@ -1,4 +1,4 @@
-import { sanitizeCustomVoiceEndpoint } from './settings';
+import { sanitizeCustomVoiceEndpoint } from './settings.js';
 import type {
   CornermanSummary,
   FetchLike,
@@ -7,7 +7,7 @@ import type {
   SummaryAdapter,
   SummaryRequest,
   VoicePersonaId,
-} from './types';
+} from './types.js';
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 

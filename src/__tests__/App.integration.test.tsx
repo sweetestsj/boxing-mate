@@ -39,6 +39,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('runs complete Demo Mode vertical slice using real core engine, unlocks audio/speech on Start Round, pauses/resumes, ends round, renders SummaryModal, and resets on Next Round', async () => {
@@ -398,5 +399,46 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(recorderRevokeSpy).toHaveBeenCalled();
     expect(urlRevokeSpy).toHaveBeenCalledWith('blob:late-recording');
+  });
+
+  it('defaults summaryAdapter to POST /api/summary and renders LLM cornerman summary when backend responds', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        headline: 'Server LLM Cornerman Breakdown',
+        spokenText:
+          'Crisp shadowboxing round. Keep snapping that jab and tucking your chin on exits.',
+        strengths: ['Active jab tempo'],
+        improvements: ['Tighten right hand return'],
+        scorecard: { totalPunches: 9999, grade: 'A' },
+      }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Demo' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5200);
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'End Round' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/summary');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(
+      screen.getByText('Server LLM Cornerman Breakdown'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Crisp shadowboxing round. Keep snapping that jab and tucking your chin on exits.',
+      ),
+    ).toBeInTheDocument();
   });
 });

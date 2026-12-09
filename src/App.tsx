@@ -3,7 +3,10 @@ import { BoxingAnalyzer } from './core/analyzer';
 import { CueScheduler } from './core/cueScheduler';
 import { RoundTimer, type RoundTimerEvent } from './core/roundTimer';
 import { loadSettings, saveSettings, type UserSettings } from './core/settings';
-import { DeterministicSummaryAdapter } from './core/summary';
+import {
+  DeterministicSummaryAdapter,
+  HttpLlmSummaryAdapter,
+} from './core/summary';
 import {
   ROUND_DURATIONS_SECONDS,
   type CoachingCue,
@@ -163,9 +166,12 @@ export function App({
     demoGeneratorRef.current = new DemoPoseGenerator();
   }
 
-  const summaryAdapterRef = useRef<SummaryAdapter>(
-    injectedSummaryAdapter ?? new DeterministicSummaryAdapter(),
-  );
+  const summaryAdapterRef = useRef<SummaryAdapter | null>(null);
+  if (!summaryAdapterRef.current) {
+    summaryAdapterRef.current =
+      injectedSummaryAdapter ??
+      new HttpLlmSummaryAdapter({ endpoint: '/api/summary' });
+  }
   const bellRef = useRef<WebAudioBell>(injectedBell ?? new WebAudioBell());
   const ownsBellRef = useRef<boolean>(!injectedBell);
   const recorderRef = useRef<RoundRecorder>(
@@ -464,7 +470,9 @@ export function App({
 
         let generated: CornermanSummary;
         try {
-          generated = await summaryAdapterRef.current.generateSummary({
+          const adapter =
+            summaryAdapterRef.current ?? new DeterministicSummaryAdapter();
+          generated = await adapter.generateSummary({
             telemetry,
             persona: activeSettings.voicePersona,
             customEndpoint: activeSettings.customVoiceEndpoint,

@@ -10,7 +10,7 @@ import {
   type PunchSide,
   type RoundDurationSeconds,
   type RoundTelemetry,
-} from './types';
+} from './types.js';
 
 export const DEFAULT_GUARD_DROP_DEBOUNCE_MS = 450;
 export const DEFAULT_LULL_THRESHOLD_MS = 5000;
