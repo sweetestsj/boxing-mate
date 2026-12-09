@@ -38,7 +38,8 @@
 
 3. **Node HTTP Server Tests (`server/__tests__/server.test.ts`)**
    - Executed in pure Node (`// @vitest-environment node`) with a real `http.Server` bound to ephemeral port `0` and temporary `distDir` fixtures.
-   - `.env` parsing & `ServerConfig`: BOM/tab-`export` handling, comment/blank-line skipping, quote stripping, prototype-pollution protection, non-overwrite of existing `process.env`, `PORT=0` fallback, `LLM_TIMEOUT_MS`/`TTS_TIMEOUT_MS` clamping, `TTS_PROVIDER` precedence (`local` > `elevenlabs` > `openai` > `none`), `LOCAL_TTS_URL` credential rejection, ElevenLabs voice ID traversal protection, `BOXING_MATE_API_DEV=1` port `5853` vs canonical `5852`.
+   - `.env` parsing & `ServerConfig`: BOM/tab-`export` handling, comment/blank-line skipping, quote stripping, prototype-pollution protection, non-overwrite of existing `process.env`, `HOST=0.0.0.0` container binding (including overriding `.env` `HOST=127.0.0.1` via `env`), `PORT=0` fallback, `LLM_TIMEOUT_MS`/`TTS_TIMEOUT_MS` clamping, `TTS_PROVIDER` precedence (`local` > `elevenlabs` > `openai` > `none`), `LOCAL_TTS_URL` credential rejection, ElevenLabs voice ID traversal protection, `BOXING_MATE_API_DEV=1` port `5853` vs canonical `5852`.
+   - Container & Vite config invariants: verifies `.dockerignore` excludes `.env`, `.env.*`, `.git`, `node_modules`, `dist`, `dist-server`, `coverage`, `*.log`, and `.DS_Store`; `Dockerfile` uses multi-stage `node:22-alpine` (`builder` + `runtime`), copies only `package.json`/`dist`/`dist-server` with `--chown=node:node`, runs as non-root `USER node`, sets `EXPOSE 5852` + `/api/health` `HEALTHCHECK`; `docker-compose.yml` configures default `boxing-mate` (`127.0.0.1:5852:5852`, `env_file` `required: false`, `HOST=0.0.0.0`, `PORT=5852`, `extra_hosts: host.docker.internal:host-gateway`) and optional `dev` profile (`boxing-mate-api-dev` + `boxing-mate-web-dev`); `vite.config.ts` defaults (`127.0.0.1`, `http://127.0.0.1:5853`) and `VITE_HOST` / `VITE_API_PROXY_TARGET` overrides.
    - `GET /api/health`: verifies LLM & TTS readiness payload without leaking configured API keys or `LOCAL_TTS_URL` credentials/host details, plus `405` on unsupported methods and `404` on unknown `/api/*` routes.
    - `POST /api/summary`: mocked Gemini Flash (`x-goog-api-key` header, never query string), mocked OpenAI (`Authorization: Bearer ...`), authoritative scorecard preservation, unconfigured fallback, `AbortController` timeout fallback, upstream non-2xx fallback, ASCII control-char and over-length rejection fallback, `413` oversized body (> 64KB, including 1.5MB chunked `ReadableStream`/`http.request`), `400` invalid JSON/schema/out-of-range metrics/invalid event array items, `405` unsupported methods.
    - `POST /api/tts`: ElevenLabs (`xi-api-key` + per-persona voice ID), OpenAI TTS (`gpt-4o-mini-tts` + persona voice), Local Mac mini TTS (`{ model, input, voice, persona, response_format }`), `503` unconfigured, `400` invalid JSON/empty/control chars/`> 1200` chars/invalid persona, `413` oversized (> 16KB chunked), `405` unsupported methods, `504` timeout with `AbortController`, `502` malformed/CRLF-tainted/multi-type `Content-Type` (`audio/mpeg\r\nSet-Cookie: x=1`, `audio/`, `audio/mpeg, text/html`, `audio/svg+xml`) / upstream error / `> 5MB` audio cap.
@@ -50,11 +51,21 @@
 
 ## Mac mini + Tailscale Verification
 
-1. **Option B (Vite Dev + API Proxy)**:
+1. **Docker Compose (Primary One-Command Startup)**:
+   - Validate config: `docker compose config` (works even without `.env`).
+   - Start container: `docker compose up -d --build`
+   - Verify health: `curl http://127.0.0.1:5852/api/health` and `docker compose ps` (wait for `healthy` status).
+   - Expose over Tailscale: `tailscale serve --bg 5852` and open `https://<mac-mini>.ts.net` on mobile.
+   - Optional local Mac mini TTS check: set `LOCAL_TTS_URL=http://host.docker.internal:8880/v1/audio/speech` in `.env` and verify `/api/health` reports `tts: { configured: true, provider: "local" }`.
+2. **Docker Compose Dev Profile (Option B Live Reload)**:
+   - Stop production container if running: `docker compose down`
+   - Start dev containers: `docker compose --profile dev up --build boxing-mate-web-dev`
+   - Verify Vite + API proxy: `curl http://127.0.0.1:5852/api/health`
+3. **Native Option B (Vite Dev + API Proxy)**:
    - Terminal 1: `npm run dev:server` (check `curl http://127.0.0.1:5853/api/health`)
    - Terminal 2: `npm run dev` (check `curl http://127.0.0.1:5852/api/health`)
    - Terminal 3: `tailscale serve --bg 5852` and open `https://<mac-mini>.ts.net` on mobile.
-2. **Production Single-Process**:
+4. **Native Production Single-Process**:
    - Run `npm run build && npm start`
    - Verify `curl http://127.0.0.1:5852/api/health` and `tailscale serve --bg 5852`.
 

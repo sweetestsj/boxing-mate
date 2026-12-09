@@ -1,0 +1,55 @@
+services:
+  boxing-mate:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5852:5852"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "5852"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  boxing-mate-api-dev:
+    profiles:
+      - dev
+    build:
+      context: .
+      target: builder
+    command: ["npm", "run", "dev:server"]
+    expose:
+      - "5853"
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - /app/dist-server
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: "0.0.0.0"
+      BOXING_MATE_API_DEV: "1"
+      PORT: "5853"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  boxing-mate-web-dev:
+    profiles:
+      - dev
+    build:
+      context: .
+      target: builder
+    command: ["npm", "run", "dev"]
+    ports:
+      - "127.0.0.1:5852:5852"
+    volumes:
+      - .:/app
+      - /app/node_modules
+    environment:
+      VITE_HOST: "0.0.0.0"
+      VITE_API_PROXY_TARGET: "http://boxing-mate-api-dev:5853"
+    depends_on:
+      - boxing-mate-api-dev

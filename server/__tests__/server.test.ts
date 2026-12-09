@@ -4,7 +4,8 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   CornermanSummary,
   FetchLike,
@@ -273,6 +274,52 @@ describe('server/config (.env & ServerConfig)', () => {
       configured: false,
       provider: 'none',
     });
+  });
+
+  it('supports HOST=0.0.0.0 binding and lets runtime env override .env HOST=127.0.0.1', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-docker-env-'));
+    tempDirs.push(tempDir);
+    const envPath = path.join(tempDir, '.env');
+    await fs.writeFile(
+      envPath,
+      [
+        'HOST=127.0.0.1',
+        'PORT=5852',
+        'LOCAL_TTS_URL=http://host.docker.internal:8880/v1/audio/speech',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const nativeConfig = loadServerConfig({
+      cwd: tempDir,
+      envPath,
+      env: {},
+    });
+    expect(nativeConfig.host).toBe('127.0.0.1');
+    expect(nativeConfig.port).toBe(5852);
+
+    const dockerConfig = loadServerConfig({
+      cwd: tempDir,
+      envPath,
+      env: { HOST: '0.0.0.0', PORT: '5852' },
+    });
+    expect(dockerConfig.host).toBe('0.0.0.0');
+    expect(dockerConfig.port).toBe(5852);
+    expect(dockerConfig.localTtsUrl).toBe(
+      'http://host.docker.internal:8880/v1/audio/speech',
+    );
+    expect(resolveTtsStatus(dockerConfig)).toEqual({
+      configured: true,
+      provider: 'local',
+    });
+
+    const devApiDockerConfig = loadServerConfig({
+      cwd: tempDir,
+      envPath,
+      env: { HOST: '0.0.0.0', BOXING_MATE_API_DEV: '1', PORT: '5853' },
+    });
+    expect(devApiDockerConfig.host).toBe('0.0.0.0');
+    expect(devApiDockerConfig.port).toBe(5853);
   });
 });
 
@@ -1293,4 +1340,218 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       expect(resBad.status).toBe(502);
     }
   });
+
+  it('binds to 0.0.0.0 for container networking and serves /api/health over loopback', async () => {
+    const server = createBoxingMateServer({
+      config: {
+        host: '0.0.0.0',
+        port: 0,
+        llmProvider: 'none',
+        ttsProvider: 'none',
+      },
+    });
+    activeServers.push(server);
+    await new Promise<void>((resolve) => {
+      server.listen(0, '0.0.0.0', () => resolve());
+    });
+    const addr = server.address() as AddressInfo;
+    expect(addr.address).toBe('0.0.0.0');
+
+    const res = await fetch(`http://127.0.0.1:${addr.port}/api/health`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      port: addr.port,
+      llm: { configured: false, provider: 'none' },
+      tts: { configured: false, provider: 'none' },
+    });
+  });
 });
+
+describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', () => {
+  const repoRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../..',
+  );
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  function extractComposeServiceBlock(
+    composeContent: string,
+    serviceName: string,
+  ): string {
+    const lines = composeContent.split(/\r?\n/);
+    const startIdx = lines.findIndex((line) => line === `  ${serviceName}:`);
+    expect(startIdx).toBeGreaterThan(-1);
+
+    const blockLines: string[] = [];
+    for (let i = startIdx + 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^[a-zA-Z0-9_-]+:/.test(line) || /^  [a-zA-Z0-9_-]+:/.test(line)) {
+        break;
+      }
+      blockLines.push(line);
+    }
+    return blockLines.join('\n');
+  }
+
+  it('excludes secrets, dependencies, and build artifacts in .dockerignore', async () => {
+    const raw = await fs.readFile(path.join(repoRoot, '.dockerignore'), 'utf8');
+    const entries = raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line !== '' && !line.startsWith('#'));
+
+    for (const required of [
+      '.git',
+      '.gitignore',
+      '.env',
+      '.env.*',
+      'node_modules',
+      'dist',
+      'dist-server',
+      'coverage',
+      '*.log',
+      '.DS_Store',
+    ]) {
+      expect(entries).toContain(required);
+    }
+
+    expect(entries.some((entry) => /^!\.env($|\.)/.test(entry))).toBe(false);
+  });
+
+  it('configures multi-stage Dockerfile with non-root node user, zero runtime node_modules, and /api/health check', async () => {
+    const dockerfile = await fs.readFile(
+      path.join(repoRoot, 'Dockerfile'),
+      'utf8',
+    );
+
+    expect(dockerfile).toContain('FROM node:22-alpine AS builder');
+    expect(dockerfile).toContain('FROM node:22-alpine AS runtime');
+    expect(dockerfile).toContain('RUN npm ci');
+    expect(dockerfile).toContain('RUN npm run build');
+
+    const [, runtimeStage] = dockerfile.split('FROM node:22-alpine AS runtime');
+    expect(runtimeStage).toBeDefined();
+    expect(runtimeStage).toContain('NODE_ENV=production');
+    expect(runtimeStage).toContain('HOST=0.0.0.0');
+    expect(runtimeStage).toContain('PORT=5852');
+    expect(runtimeStage).toContain(
+      'COPY --from=builder --chown=node:node /app/package.json ./',
+    );
+    expect(runtimeStage).toContain(
+      'COPY --from=builder --chown=node:node /app/dist ./dist',
+    );
+    expect(runtimeStage).toContain(
+      'COPY --from=builder --chown=node:node /app/dist-server ./dist-server',
+    );
+    expect(runtimeStage).not.toContain('node_modules');
+    expect(runtimeStage).not.toMatch(/COPY\s+.*\.env/);
+
+    const userLines = runtimeStage
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('USER '));
+    expect(userLines[userLines.length - 1]).toBe('USER node');
+
+    expect(runtimeStage).toContain('EXPOSE 5852');
+    expect(runtimeStage).toContain('HEALTHCHECK');
+    expect(runtimeStage).toContain('http://127.0.0.1:5852/api/health');
+    expect(runtimeStage).toContain('CMD ["node", "dist-server/server/index.js"]');
+  });
+
+  it('configures docker-compose.yml with localhost-only port 5852, optional .env, HOST=0.0.0.0, host.docker.internal, and dev profile', async () => {
+    const compose = await fs.readFile(
+      path.join(repoRoot, 'docker-compose.yml'),
+      'utf8',
+    );
+
+    // Ensure no wildcard port exposure (must stay bound to 127.0.0.1 on host)
+    expect(compose).not.toMatch(/^\s*-\s*["']?(?:0\.0\.0\.0:)?5852:5852["']?\s*$/m);
+
+    const prodBlock = extractComposeServiceBlock(compose, 'boxing-mate');
+    expect(prodBlock).not.toContain('profiles:');
+    expect(prodBlock).toContain('build: .');
+    expect(prodBlock).toContain('restart: unless-stopped');
+    expect(prodBlock).toContain('"127.0.0.1:5852:5852"');
+    expect(prodBlock).toContain('path: .env');
+    expect(prodBlock).toContain('required: false');
+    expect(prodBlock).toContain('HOST: "0.0.0.0"');
+    expect(prodBlock).toContain('PORT: "5852"');
+    expect(prodBlock).toContain('"host.docker.internal:host-gateway"');
+
+    const apiDevBlock = extractComposeServiceBlock(
+      compose,
+      'boxing-mate-api-dev',
+    );
+    expect(apiDevBlock).toContain('profiles:');
+    expect(apiDevBlock).toContain('- dev');
+    expect(apiDevBlock).toContain('target: builder');
+    expect(apiDevBlock).toContain('"npm", "run", "dev:server"');
+    expect(apiDevBlock).toContain('path: .env');
+    expect(apiDevBlock).toContain('required: false');
+    expect(apiDevBlock).toContain('HOST: "0.0.0.0"');
+    expect(apiDevBlock).toContain('BOXING_MATE_API_DEV: "1"');
+    expect(apiDevBlock).toContain('PORT: "5853"');
+    expect(apiDevBlock).toContain('"host.docker.internal:host-gateway"');
+
+    const webDevBlock = extractComposeServiceBlock(
+      compose,
+      'boxing-mate-web-dev',
+    );
+    expect(webDevBlock).toContain('profiles:');
+    expect(webDevBlock).toContain('- dev');
+    expect(webDevBlock).toContain('target: builder');
+    expect(webDevBlock).toContain('"npm", "run", "dev"');
+    expect(webDevBlock).toContain('"127.0.0.1:5852:5852"');
+    expect(webDevBlock).toContain('VITE_HOST: "0.0.0.0"');
+    expect(webDevBlock).toContain(
+      'VITE_API_PROXY_TARGET: "http://boxing-mate-api-dev:5853"',
+    );
+    expect(webDevBlock).toContain('depends_on:');
+    expect(webDevBlock).toContain('- boxing-mate-api-dev');
+  });
+
+  it('preserves vite.config.ts defaults and supports VITE_HOST / VITE_API_PROXY_TARGET overrides', async () => {
+    vi.stubEnv('VITE_HOST', '');
+    vi.stubEnv('VITE_API_PROXY_TARGET', '');
+    vi.resetModules();
+
+    const defaultMod = (await import('../../vite.config.js')) as {
+      default: {
+        server?: {
+          host?: string;
+          port?: number;
+          strictPort?: boolean;
+          allowedHosts?: string[];
+          proxy?: Record<string, string>;
+        };
+        preview?: { host?: string; port?: number };
+      };
+    };
+    expect(defaultMod.default.server?.host).toBe('127.0.0.1');
+    expect(defaultMod.default.server?.port).toBe(5852);
+    expect(defaultMod.default.server?.strictPort).toBe(true);
+    expect(defaultMod.default.server?.allowedHosts).toContain('.ts.net');
+    expect(defaultMod.default.server?.proxy?.['/api']).toBe(
+      'http://127.0.0.1:5853',
+    );
+    expect(defaultMod.default.preview?.host).toBe('127.0.0.1');
+    expect(defaultMod.default.preview?.port).toBe(5852);
+
+    vi.stubEnv('VITE_HOST', '0.0.0.0');
+    vi.stubEnv('VITE_API_PROXY_TARGET', 'http://boxing-mate-api-dev:5853');
+    vi.resetModules();
+
+    const overrideMod = (await import('../../vite.config.js')) as typeof defaultMod;
+    expect(overrideMod.default.server?.host).toBe('0.0.0.0');
+    expect(overrideMod.default.server?.proxy?.['/api']).toBe(
+      'http://boxing-mate-api-dev:5853',
+    );
+    expect(overrideMod.default.preview?.host).toBe('0.0.0.0');
+  });
+});
+
