@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Boxing Mate icon">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111827" />
+      <stop offset="100%" stop-color="#090d16" />
+    </linearGradient>
+    <linearGradient id="glove" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f43f5e" />
+      <stop offset="100%" stop-color="#dc2626" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#1f2937" stroke-width="12" />
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#ef4444" stroke-width="12" stroke-dasharray="280 830" stroke-linecap="round" transform="rotate(-110 256 256)" />
+  <!-- Stylized boxing glove centered inside maskable safe zone -->
+  <path
+    d="M198 158c-32 0-58 26-58 58v46c0 24 14 45 34 55v29c0 13 11 24 24 24h104c13 0 24-11 24-24v-30c18-12 30-33 30-56v-44c0-32-26-58-58-58H198z"
+    fill="url(#glove)"
+  />
+  <!-- Thumb wrap -->
+  <path
+    d="M164 238c-14 0-26 11-26 26v24c0 15 12 26 26 26h26v-76h-26z"
+    fill="#b91c1c"
+  />
+  <!-- Wrist cuff -->
+  <rect x="180" y="324" width="144" height="44" rx="12" fill="#f8fafc" />
+  <rect x="206" y="338" width="92" height="16" rx="8" fill="#0f172a" />
+  <!-- Voice wave accent -->
+  <path
+    d="M364 188c16 18 24 42 24 68s-8 50-24 68"
+    fill="none"
+    stroke="#fbbf24"
+    stroke-width="14"
+    stroke-linecap="round"
+  />
+  <path
+    d="M336 212c10 12 16 28 16 44s-6 32-16 44"
+    fill="none"
+    stroke="#fbbf24"
+    stroke-width="14"
+    stroke-linecap="round"
+  />
+</svg>

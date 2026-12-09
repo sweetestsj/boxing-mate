@@ -1,0 +1,400 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_SETTINGS,
+  SETTINGS_STORAGE_KEY,
+  SETTINGS_VERSION,
+  loadSettings,
+  migrateSettings,
+  saveSettings,
+  type StorageLike,
+  type UserSettings,
+} from '../settings';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+function createMemoryStorage(initial: Record<string, string> = {}): StorageLike & {
+  store: Record<string, string>;
+} {
+  const store: Record<string, string> = { ...initial };
+  return {
+    store,
+    getItem(key: string) {
+      return Object.prototype.hasOwnProperty.call(store, key)
+        ? store[key]
+        : null;
+    },
+    setItem(key: string, value: string) {
+      store[key] = value;
+    },
+  };
+}
+
+describe('DEFAULT_SETTINGS', () => {
+  it('defines expected v1 default values and is frozen', () => {
+    expect(DEFAULT_SETTINGS).toEqual({
+      version: 1,
+      roundDurationSeconds: 180,
+      voicePersona: 'default_male',
+      customVoiceEndpoint: '',
+      showPoseOverlay: true,
+      recordRound: false,
+      demoMode: false,
+      voiceEnabled: true,
+    });
+    expect(SETTINGS_VERSION).toBe(1);
+    expect(Object.isFrozen(DEFAULT_SETTINGS)).toBe(true);
+  });
+});
+
+describe('migrateSettings', () => {
+  it('returns fresh default copies for null, undefined, and non-object inputs', () => {
+    const invalidInputs: unknown[] = [
+      null,
+      undefined,
+      'settings',
+      123,
+      NaN,
+      true,
+      false,
+      [],
+      ['180'],
+      new Date(),
+      () => {},
+    ];
+
+    for (const input of invalidInputs) {
+      const result = migrateSettings(input);
+      expect(result).toEqual(DEFAULT_SETTINGS);
+      expect(result).not.toBe(DEFAULT_SETTINGS);
+    }
+  });
+
+  it('preserves valid v1 settings across all supported durations and personas', () => {
+    const input: UserSettings = {
+      version: 1,
+      roundDurationSeconds: 120,
+      voicePersona: 'old_school_cornerman',
+      customVoiceEndpoint: '  https://voice.example.com/tts  ',
+      showPoseOverlay: false,
+      recordRound: true,
+      demoMode: true,
+      voiceEnabled: false,
+    };
+
+    expect(migrateSettings(input)).toEqual({
+      version: 1,
+      roundDurationSeconds: 120,
+      voicePersona: 'old_school_cornerman',
+      customVoiceEndpoint: 'https://voice.example.com/tts',
+      showPoseOverlay: false,
+      recordRound: true,
+      demoMode: true,
+      voiceEnabled: false,
+    });
+  });
+
+  it('migrates legacy v0 shapes (durationMinutes and persona) without throwing', () => {
+    expect(
+      migrateSettings({
+        durationMinutes: 1,
+        persona: 'calm_technician',
+      }),
+    ).toEqual({
+      ...DEFAULT_SETTINGS,
+      roundDurationSeconds: 60,
+      voicePersona: 'calm_technician',
+    });
+
+    expect(
+      migrateSettings({
+        version: 0,
+        durationMinutes: 2,
+        persona: 'default_female',
+        showPoseOverlay: false,
+        voiceEnabled: false,
+      }),
+    ).toEqual({
+      ...DEFAULT_SETTINGS,
+      roundDurationSeconds: 120,
+      voicePersona: 'default_female',
+      showPoseOverlay: false,
+      voiceEnabled: false,
+    });
+
+    expect(
+      migrateSettings({
+        version: 0,
+        durationMinutes: 3,
+        persona: 'custom',
+        customVoiceEndpoint: '/api/voice',
+      }),
+    ).toEqual({
+      ...DEFAULT_SETTINGS,
+      roundDurationSeconds: 180,
+      voicePersona: 'custom',
+      customVoiceEndpoint: '/api/voice',
+    });
+  });
+
+  it('prefers valid v1 fields over legacy v0 fields when both are present', () => {
+    const result = migrateSettings({
+      version: 1,
+      roundDurationSeconds: 60,
+      durationMinutes: 3,
+      voicePersona: 'old_school_cornerman',
+      persona: 'default_female',
+    });
+
+    expect(result.roundDurationSeconds).toBe(60);
+    expect(result.voicePersona).toBe('old_school_cornerman');
+  });
+
+  it('falls back to defaults for out-of-range durations, unknown personas, and corrupt fields', () => {
+    const badDurations: unknown[] = [
+      0,
+      -60,
+      45,
+      90,
+      240,
+      180.5,
+      NaN,
+      Infinity,
+      -Infinity,
+      '180',
+      null,
+    ];
+
+    for (const badDuration of badDurations) {
+      expect(
+        migrateSettings({ roundDurationSeconds: badDuration }).roundDurationSeconds,
+      ).toBe(DEFAULT_SETTINGS.roundDurationSeconds);
+    }
+
+    const badLegacyMinutes: unknown[] = [0, -1, 1.5, 4, NaN, Infinity, '2'];
+    for (const badMin of badLegacyMinutes) {
+      expect(
+        migrateSettings({ durationMinutes: badMin }).roundDurationSeconds,
+      ).toBe(DEFAULT_SETTINGS.roundDurationSeconds);
+    }
+
+    const badPersonas: unknown[] = [
+      'unknown_coach',
+      '',
+      'DEFAULT_MALE',
+      123,
+      null,
+      {},
+    ];
+    for (const badPersona of badPersonas) {
+      expect(
+        migrateSettings({ voicePersona: badPersona }).voicePersona,
+      ).toBe(DEFAULT_SETTINGS.voicePersona);
+    }
+
+    expect(
+      migrateSettings({
+        version: 99,
+        roundDurationSeconds: 120,
+        showPoseOverlay: 'false',
+        recordRound: 'true',
+        demoMode: 1,
+        voiceEnabled: 0,
+      }),
+    ).toEqual({
+      ...DEFAULT_SETTINGS,
+      roundDurationSeconds: 120,
+    });
+  });
+
+  it('sanitizes customVoiceEndpoint and rejects dangerous URL schemes', () => {
+    expect(
+      migrateSettings({ customVoiceEndpoint: 'https://api.example.com/speak' })
+        .customVoiceEndpoint,
+    ).toBe('https://api.example.com/speak');
+
+    expect(
+      migrateSettings({ customVoiceEndpoint: 'http://localhost:8787/tts' })
+        .customVoiceEndpoint,
+    ).toBe('http://localhost:8787/tts');
+
+    expect(
+      migrateSettings({ customVoiceEndpoint: '/api/tts' }).customVoiceEndpoint,
+    ).toBe('/api/tts');
+
+    const unsafeOrInvalid: unknown[] = [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      '//evil.example.com/tts',
+      'not a valid url',
+      '   ',
+      12345,
+      null,
+    ];
+
+    for (const endpoint of unsafeOrInvalid) {
+      expect(
+        migrateSettings({ customVoiceEndpoint: endpoint }).customVoiceEndpoint,
+      ).toBe('');
+    }
+  });
+
+  it('resists prototype pollution payloads and hostile objects', () => {
+    const jsonPayload = JSON.parse(
+      '{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted2":true}},"prototype":{"polluted3":true},"roundDurationSeconds":120,"voicePersona":"calm_technician"}',
+    ) as unknown;
+
+    const migrated = migrateSettings(jsonPayload);
+
+    expect(migrated.roundDurationSeconds).toBe(120);
+    expect(migrated.voicePersona).toBe('calm_technician');
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).polluted2).toBeUndefined();
+    expect(({} as Record<string, unknown>).polluted3).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(migrated, '__proto__')).toBe(
+      false,
+    );
+    expect(Object.prototype.hasOwnProperty.call(migrated, 'constructor')).toBe(
+      false,
+    );
+    expect(Object.prototype.hasOwnProperty.call(migrated, 'prototype')).toBe(
+      false,
+    );
+
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto.roundDurationSeconds = 60;
+    nullProto.demoMode = true;
+    expect(migrateSettings(nullProto)).toEqual({
+      ...DEFAULT_SETTINGS,
+      roundDurationSeconds: 60,
+      demoMode: true,
+    });
+
+    const hostileGetter: Record<string, unknown> = {
+      hasOwnProperty: () => {
+        throw new Error('hijacked hasOwnProperty');
+      },
+      voicePersona: 'old_school_cornerman',
+    };
+    Object.defineProperty(hostileGetter, 'roundDurationSeconds', {
+      enumerable: true,
+      get() {
+        throw new Error('getter explosion');
+      },
+    });
+
+    expect(() => migrateSettings(hostileGetter)).not.toThrow();
+    expect(migrateSettings(hostileGetter)).toEqual({
+      ...DEFAULT_SETTINGS,
+      voicePersona: 'old_school_cornerman',
+    });
+  });
+});
+
+describe('loadSettings & saveSettings', () => {
+  it('round-trips valid settings through StorageLike', () => {
+    const storage = createMemoryStorage();
+    const toSave: UserSettings = {
+      version: 1,
+      roundDurationSeconds: 60,
+      voicePersona: 'old_school_cornerman',
+      customVoiceEndpoint: 'https://tts.example.com/v1',
+      showPoseOverlay: false,
+      recordRound: true,
+      demoMode: true,
+      voiceEnabled: false,
+    };
+
+    expect(saveSettings(toSave, storage)).toBe(true);
+    expect(storage.store[SETTINGS_STORAGE_KEY]).toBeTypeOf('string');
+    expect(loadSettings(storage)).toEqual(toSave);
+  });
+
+  it('migrates legacy v0 data stored in StorageLike on load', () => {
+    const storage = createMemoryStorage({
+      [SETTINGS_STORAGE_KEY]: JSON.stringify({
+        version: 0,
+        durationMinutes: 2,
+        persona: 'calm_technician',
+      }),
+    });
+
+    expect(loadSettings(storage)).toEqual({
+      ...DEFAULT_SETTINGS,
+      roundDurationSeconds: 120,
+      voicePersona: 'calm_technician',
+    });
+  });
+
+  it('sanitizes invalid fields before saving to storage', () => {
+    const storage = createMemoryStorage();
+    const dirty = {
+      version: 1,
+      roundDurationSeconds: 999,
+      voicePersona: 'invalid',
+      customVoiceEndpoint: 'javascript:alert(1)',
+      showPoseOverlay: 'yes',
+      recordRound: true,
+      demoMode: false,
+      voiceEnabled: true,
+    } as unknown as UserSettings;
+
+    expect(saveSettings(dirty, storage)).toBe(true);
+    expect(loadSettings(storage)).toEqual({
+      ...DEFAULT_SETTINGS,
+      recordRound: true,
+    });
+  });
+
+  it('returns defaults for missing or malformed JSON in storage', () => {
+    const emptyStorage = createMemoryStorage();
+    expect(loadSettings(emptyStorage)).toEqual(DEFAULT_SETTINGS);
+
+    const corruptStorage = createMemoryStorage({
+      [SETTINGS_STORAGE_KEY]: '{not valid json',
+    });
+    expect(loadSettings(corruptStorage)).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it('never throws when storage operations throw or storage is unavailable', () => {
+    const failingStorage: StorageLike = {
+      getItem() {
+        throw new Error('SecurityError');
+      },
+      setItem() {
+        throw new Error('QuotaExceededError');
+      },
+    };
+
+    expect(loadSettings(failingStorage)).toEqual(DEFAULT_SETTINGS);
+    expect(saveSettings({ ...DEFAULT_SETTINGS }, failingStorage)).toBe(false);
+  });
+
+  it('safely handles omitted storage when global localStorage is missing or throws on access', () => {
+    vi.stubGlobal('localStorage', undefined);
+    expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
+    expect(saveSettings({ ...DEFAULT_SETTINGS })).toBe(false);
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'localStorage',
+    );
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        throw new Error('localStorage disabled');
+      },
+    });
+
+    try {
+      expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
+      expect(saveSettings({ ...DEFAULT_SETTINGS })).toBe(false);
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, 'localStorage', originalDescriptor);
+      }
+    }
+  });
+});
