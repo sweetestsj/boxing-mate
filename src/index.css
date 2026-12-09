@@ -535,6 +535,21 @@ body,
   font-size: 0.85rem;
 }
 
+.server-status-row {
+  padding-top: 0.125rem;
+}
+
+.server-status-text {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.input-hint-error {
+  font-size: 0.74rem;
+  color: #fca5a5;
+}
+
 .toggles-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -6,7 +6,7 @@ Real-time on-device voice boxing coach PWA with optional server-side LLM cornerm
 
 ```bash
 npm install
-cp .env.example .env # optional: add GEMINI_API_KEY or OPENAI_API_KEY
+cp .env.example .env # optional: add LLM (GEMINI_API_KEY / OPENAI_API_KEY) and TTS (LOCAL_TTS_URL / ELEVENLABS_API_KEY / OPENAI_API_KEY)
 ```
 
 ### Mac mini + Tailscale Option B (Vite HMR + API Proxy on Port `5852`)

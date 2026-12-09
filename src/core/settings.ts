@@ -1,7 +1,9 @@
 import {
   ROUND_DURATIONS_SECONDS,
+  VOICE_BACKENDS,
   VOICE_PERSONA_IDS,
   type RoundDurationSeconds,
+  type VoiceBackend,
   type VoicePersonaId,
 } from './types.js';
 
@@ -18,6 +20,7 @@ export interface UserSettings {
   version: typeof SETTINGS_VERSION;
   roundDurationSeconds: RoundDurationSeconds;
   voicePersona: VoicePersonaId;
+  voiceBackend: VoiceBackend;
   customVoiceEndpoint: string;
   showPoseOverlay: boolean;
   recordRound: boolean;
@@ -29,6 +32,7 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   version: SETTINGS_VERSION,
   roundDurationSeconds: 180,
   voicePersona: 'default_male',
+  voiceBackend: 'auto',
   customVoiceEndpoint: '',
   showPoseOverlay: true,
   recordRound: false,
@@ -77,6 +81,13 @@ function isValidVoicePersona(value: unknown): value is VoicePersonaId {
     typeof value === 'string' &&
     (VOICE_PERSONA_IDS as readonly string[]).includes(value)
   );
+}
+
+function resolveVoiceBackend(value: unknown): VoiceBackend {
+  return typeof value === 'string' &&
+    (VOICE_BACKENDS as readonly string[]).includes(value)
+    ? (value as VoiceBackend)
+    : DEFAULT_SETTINGS.voiceBackend;
 }
 
 export function sanitizeCustomVoiceEndpoint(value: unknown): string {
@@ -205,6 +216,7 @@ export function migrateSettings(raw: unknown): UserSettings {
       version: SETTINGS_VERSION,
       roundDurationSeconds: resolveRoundDuration(raw),
       voicePersona: resolveVoicePersona(raw),
+      voiceBackend: resolveVoiceBackend(safeGetOwn(raw, 'voiceBackend')),
       customVoiceEndpoint: sanitizeCustomVoiceEndpoint(
         safeGetOwn(raw, 'customVoiceEndpoint'),
       ),

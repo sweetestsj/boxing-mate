@@ -22,19 +22,33 @@ import {
 import {
   createDefaultServerConfig,
   resolveLlmStatus,
+  resolveTtsStatus,
   type ServerConfig,
 } from './config.js';
 import {
   createServerSummaryGenerator,
   type ServerSummaryGenerator,
 } from './llmSummary.js';
+import {
+  TtsTimeoutError,
+  TtsUnconfiguredError,
+  TtsUpstreamError,
+  synthesizeServerSpeech,
+  type TtsFetchLike,
+  type TtsSynthesisResult,
+  type TtsSynthesizeInput,
+} from './tts.js';
 
 export const MAX_SUMMARY_BODY_BYTES = 64 * 1024;
+export const MAX_TTS_BODY_BYTES = 16 * 1024;
+export const MAX_TTS_TEXT_LENGTH = 1200;
 
 export interface BoxingMateServerOptions {
   config?: Partial<ServerConfig>;
   fetch?: FetchLike;
+  ttsFetch?: TtsFetchLike;
   generateSummary?: ServerSummaryGenerator;
+  synthesizeSpeech?: (input: TtsSynthesizeInput) => Promise<TtsSynthesisResult>;
 }
 
 const MIME_TYPES: Readonly<Record<string, string>> = Object.freeze({
@@ -92,8 +106,8 @@ const MAX_VARIANCE = 1000;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 
 class PayloadTooLargeError extends Error {
-  constructor() {
-    super(`Request body exceeds ${MAX_SUMMARY_BODY_BYTES} bytes`);
+  constructor(maxBytes: number) {
+    super(`Request body exceeds ${maxBytes} bytes`);
   }
 }
 
@@ -510,6 +524,46 @@ function validateSummaryRequest(
   };
 }
 
+function validateTtsRequest(
+  payload: unknown,
+): { ok: true; value: TtsSynthesizeInput } | { ok: false; error: string } {
+  if (!isPlainRecord(payload)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+
+  const persona = getOwn(payload, 'persona');
+  if (
+    typeof persona !== 'string' ||
+    !(VOICE_PERSONA_IDS as readonly string[]).includes(persona)
+  ) {
+    return { ok: false, error: 'Invalid or missing voice persona.' };
+  }
+
+  const rawText = getOwn(payload, 'text');
+  if (typeof rawText !== 'string' || CONTROL_CHAR_RE.test(rawText)) {
+    return { ok: false, error: 'Invalid or unsafe TTS text.' };
+  }
+  const trimmed = rawText.trim();
+  if (
+    trimmed === '' ||
+    trimmed.length > MAX_TTS_TEXT_LENGTH ||
+    rawText.length > MAX_TTS_TEXT_LENGTH * 2
+  ) {
+    return {
+      ok: false,
+      error: `TTS text must be between 1 and ${MAX_TTS_TEXT_LENGTH} characters.`,
+    };
+  }
+
+  return {
+    ok: true,
+    value: {
+      text: trimmed,
+      persona: persona as VoicePersonaId,
+    },
+  };
+}
+
 function sendJson(
   res: ServerResponse,
   statusCode: number,
@@ -560,16 +614,16 @@ function drainOversizedRequestSafely(req: IncomingMessage): void {
   }
 }
 
-async function readRequestBody(req: IncomingMessage): Promise<string> {
+async function readRequestBody(
+  req: IncomingMessage,
+  maxBytes: number = MAX_SUMMARY_BODY_BYTES,
+): Promise<string> {
   const contentLengthHeader = req.headers['content-length'];
   if (typeof contentLengthHeader === 'string') {
     const declaredLength = Number(contentLengthHeader);
-    if (
-      Number.isFinite(declaredLength) &&
-      declaredLength > MAX_SUMMARY_BODY_BYTES
-    ) {
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
       drainOversizedRequestSafely(req);
-      throw new PayloadTooLargeError();
+      throw new PayloadTooLargeError(maxBytes);
     }
   }
 
@@ -581,7 +635,7 @@ async function readRequestBody(req: IncomingMessage): Promise<string> {
     const onData = (chunk: Buffer | string): void => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
-      if (totalBytes > MAX_SUMMARY_BODY_BYTES) {
+      if (totalBytes > maxBytes) {
         if (!settled) {
           settled = true;
           chunks.length = 0;
@@ -589,7 +643,7 @@ async function readRequestBody(req: IncomingMessage): Promise<string> {
           req.removeListener('end', onEnd);
           req.removeListener('error', onError);
           drainOversizedRequestSafely(req);
-          reject(new PayloadTooLargeError());
+          reject(new PayloadTooLargeError(maxBytes));
         }
         return;
       }
@@ -857,6 +911,11 @@ export function createBoxingMateServer(
     options?.generateSummary ??
     createServerSummaryGenerator(config, { fetch: options?.fetch });
 
+  const synthesizeSpeech =
+    options?.synthesizeSpeech ??
+    ((input: TtsSynthesizeInput) =>
+      synthesizeServerSpeech(input, config, options?.ttsFetch));
+
   const server = http.createServer((req, res) => {
     void (async () => {
       const rawUrl = req.url ?? '/';
@@ -901,7 +960,7 @@ export function createBoxingMateServer(
             ok: true,
             port: activePort,
             llm: resolveLlmStatus(config),
-            tts: { configured: false, provider: 'none' },
+            tts: resolveTtsStatus(config),
           },
           { headOnly: method === 'HEAD' },
         );
@@ -921,7 +980,7 @@ export function createBoxingMateServer(
 
         let rawBody: string;
         try {
-          rawBody = await readRequestBody(req);
+          rawBody = await readRequestBody(req, MAX_SUMMARY_BODY_BYTES);
         } catch (err) {
           if (err instanceof PayloadTooLargeError) {
             sendJson(
@@ -954,6 +1013,79 @@ export function createBoxingMateServer(
           validation.value,
         );
         sendJson(res, 200, summary);
+        return;
+      }
+
+      if (pathname === '/api/tts') {
+        if (method !== 'POST') {
+          sendJson(
+            res,
+            405,
+            { error: 'Method Not Allowed' },
+            { allow: 'POST' },
+          );
+          return;
+        }
+
+        let rawBody: string;
+        try {
+          rawBody = await readRequestBody(req, MAX_TTS_BODY_BYTES);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(
+              res,
+              413,
+              { error: err.message },
+              { closeConnection: true },
+            );
+            return;
+          }
+          sendJson(res, 400, { error: 'Unable to read request body.' });
+          return;
+        }
+
+        let parsedBody: unknown;
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.' });
+          return;
+        }
+
+        const validation = validateTtsRequest(parsedBody);
+        if (!validation.ok) {
+          sendJson(res, 400, { error: validation.error });
+          return;
+        }
+
+        try {
+          const result = await synthesizeSpeech(validation.value);
+          if (res.writableEnded) {
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': result.contentType,
+            'Content-Length': result.audio.byteLength,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'X-TTS-Provider': result.provider,
+          });
+          res.end(result.audio);
+        } catch (err) {
+          if (err instanceof TtsUnconfiguredError) {
+            sendJson(res, 503, { error: 'TTS provider is not configured.' });
+            return;
+          }
+          if (err instanceof TtsTimeoutError) {
+            sendJson(res, 504, { error: 'TTS request timed out.' });
+            return;
+          }
+          if (err instanceof TtsUpstreamError) {
+            sendJson(res, 502, { error: 'TTS upstream synthesis failed.' });
+            return;
+          }
+          sendJson(res, 502, { error: 'TTS upstream synthesis failed.' });
+        }
         return;
       }
 

@@ -74,6 +74,17 @@ export const VOICE_PERSONA_IDS: readonly VoicePersonaId[] = Object.freeze([
 ] as const);
 
 /**
+ * Voice synthesis routing backend preference.
+ */
+export type VoiceBackend = 'auto' | 'browser' | 'custom';
+
+export const VOICE_BACKENDS: readonly VoiceBackend[] = Object.freeze([
+  'auto',
+  'browser',
+  'custom',
+] as const);
+
+/**
  * Coaching cue categories emitted by the live heuristics loop.
  */
 export type CueCategory =
