@@ -107,6 +107,8 @@ export interface CoachingCue {
   timestampMs: number;
   /** Optional identifier for per-issue cooldown deduplication (e.g. 'left_guard_drop'). */
   issueKey?: string;
+  /** Optional override allowing urgent cues (e.g. 30s/10s pacing warnings) to bypass global cooldown. */
+  bypassGlobalCooldown?: boolean;
 }
 
 export type PunchSide = 'left' | 'right';
@@ -138,6 +140,10 @@ export interface RoundTelemetry {
   rightPunches: number;
   punchEvents: PunchEvent[];
   punchesPerMinute: number;
+  earlyHalfPpm: number;
+  lateHalfPpm: number;
+  paceDropOffPercent: number;
+  guardDisciplinePercent: number;
   guardDropCount: number;
   leftGuardDropCount: number;
   rightGuardDropCount: number;
@@ -156,6 +162,8 @@ export interface RoundScorecard {
   leftPunches: number;
   rightPunches: number;
   punchesPerMinute: number;
+  guardDisciplinePercent: number;
+  paceDropOffPercent: number;
   guardDrops: number;
   lulls: number;
   headMovement: HeadMovementRating;
@@ -178,6 +186,7 @@ export interface CornermanSummary {
 export interface SummaryRequest {
   telemetry: RoundTelemetry;
   persona: VoicePersonaId;
+  customEndpoint?: string;
 }
 
 /**
@@ -207,3 +216,25 @@ export interface VoiceAdapter {
   speak(text: string, options?: VoiceSpeakOptions): Promise<void>;
   stop(): void;
 }
+
+/**
+ * Minimal DOM-free HTTP types for injectable fetch adapters.
+ */
+export interface HttpResponseLike {
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+  arrayBuffer?(): Promise<ArrayBuffer>;
+}
+
+export interface HttpRequestInitLike {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal;
+}
+
+export type FetchLike = (
+  input: string,
+  init?: HttpRequestInitLike,
+) => Promise<HttpResponseLike>;

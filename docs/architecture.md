@@ -12,62 +12,85 @@ Boxing Mate separates live, sub-second coaching feedback from reflective end-of-
 Camera / Demo / Replay
    └─▶ PoseTracker (src/runtime/)
           └─▶ PoseFrame (timestampMs, landmarks)
-                 └─▶ Boxing Heuristics Analyzer (src/core/)
+                 └─▶ BoxingAnalyzer (src/core/analyzer.ts)
                         ├─▶ Telemetry Accumulator (RoundTelemetry)
                         └─▶ CoachingCue candidates
-                               └─▶ Priority & Cooldown CueScheduler (src/core/)
-                                      └─▶ VoiceAdapter (src/runtime/)
+                               └─▶ CueScheduler (src/core/cueScheduler.ts)
+                                      └─▶ formatCueForPersona (src/core/voice.ts)
+                                             └─▶ VoiceAdapter (src/runtime/)
 ```
 
 - Runs strictly on-device with zero network round-trips during active rounds.
 - MediaPipe Pose Landmarker (`@mediapipe/tasks-vision`) emits normalized 33-point landmarks indexed via `POSE_LANDMARK` (`src/core/types.ts`).
-- Pure heuristics compute guard drops, left/right punch events and work rate, inactivity lulls, rolling head movement variance, and round pacing cues while accumulating `RoundTelemetry`.
-- A deterministic cue scheduler enforces priority ordering (`CUE_PRIORITY_RANK`) and global/per-issue cooldowns so spoken cues remain crisp and non-overlapping.
+- `RoundTimer` (`src/core/roundTimer.ts`) drives the deterministic round phase (`idle` -> `countdown` (3s) -> `active` <-> `paused` -> `ended`) and emits `countdown_tick`, `round_start`, `warning_30s`, `warning_10s`, and `round_end` events.
+- `BoxingAnalyzer` (`src/core/analyzer.ts`) computes guard drops, left/right punch events and pace metrics, inactivity lulls, rolling head movement variance, and candidate cues while accumulating `RoundTelemetry`.
+- `CueScheduler` (`src/core/cueScheduler.ts`) enforces category/priority ordering and global/per-issue cooldowns so spoken cues remain crisp and non-overlapping.
 
 ### Loop 2 — End-of-Round Cornerman Summary Loop
 
 ```text
 Round Ended (timer 0:00 or early End Round)
    └─▶ RoundTelemetry + VoicePersonaId
-          └─▶ SummaryAdapter (src/core/)
+          └─▶ SummaryAdapter (src/core/summary.ts)
                  ├─▶ DeterministicSummaryAdapter (default, offline)
-                 └─▶ Optional LLM SummaryAdapter (pluggable)
+                 └─▶ HttpLlmSummaryAdapter (pluggable LLM API w/ deterministic fallback)
                         └─▶ CornermanSummary (spokenText + RoundScorecard)
                                ├─▶ VoiceAdapter.speak(spokenText)
                                └─▶ End-of-Round Summary Modal UI
 ```
 
 - Executes once when a round transitions to `'ended'`.
-- Consumes accumulated `RoundTelemetry` and returns a `CornermanSummary` containing a 15–25 second cornerman script (`spokenText`), strengths, focus improvements, and a structured `RoundScorecard`.
-- The `SummaryAdapter` interface is asynchronous (`Promise<CornermanSummary>`) so remote LLM-backed adapters can be swapped in without changing the UI or telemetry contract.
+- Consumes accumulated `RoundTelemetry` and returns a `CornermanSummary` containing a 15–25 second (~40–65 word) cornerman script (`spokenText`), strengths, focus improvements, and a structured `RoundScorecard`.
+- `HttpLlmSummaryAdapter` validates remote LLM payloads strictly, keeps telemetry metrics authoritative on the scorecard, and falls back seamlessly to `DeterministicSummaryAdapter` when unconfigured, offline, timed out, or malformed.
 
 ## Module Boundaries (`core` / `runtime` / `components`)
 
 | Directory | Responsibility | Purity & Environment Rules |
 | --- | --- | --- |
-| `src/core/` | Domain types, settings migration, heuristics analyzer, cue scheduler, round timer state machine, voice personas, summary generation | **Pure TypeScript only.** Zero imports from `react`, `window`, `document`, MediaPipe runtime, or Web APIs. Time and storage are injected. |
+| `src/core/` | Domain types, settings migration, round timer, heuristics analyzer, cue scheduler, voice personas/HTTP TTS, summary adapters | **Pure TypeScript only.** Zero imports from `react`, `window`, `document`, MediaPipe runtime, or DOM APIs. Verified under Vitest `--environment node`. |
 | `src/runtime/` | Browser I/O adapters: camera & MediaPipe `PoseLandmarker`, Web Speech TTS, Web Audio bell synthesizer, Screen Wake Lock, `MediaRecorder` | Encapsulates browser APIs and user-gesture audio/speech unlocks behind clean interfaces. |
 | `src/components/` & `src/App.tsx` | Mobile portrait UI, HUD, camera mirror & overlay canvas, round controls, summary modal | Thin presentation layer wiring `src/runtime/` streams into `src/core/` state and rendering outputs. |
 
-## Core Types & Adapter Interfaces (`src/core/types.ts`)
+## Core Modules (`src/core/`)
 
+### `src/core/types.ts`
 - **Pose representation**: `POSE_LANDMARK`, `PoseLandmark`, `PoseFrame`.
 - **Round lifecycle**: `RoundDurationSeconds` (`60 | 120 | 180`), `RoundPhase` (`'idle' | 'countdown' | 'active' | 'paused' | 'ended'`).
-- **Coaching & telemetry**: `CueCategory`, `CuePriority`, `CoachingCue`, `PunchEvent`, `GuardDropEvent`, `HeadMovementRating`, `RoundTelemetry`.
+- **Coaching & telemetry**: `CueCategory`, `CuePriority`, `CUE_PRIORITY_RANK`, `CoachingCue`, `PunchEvent`, `GuardDropEvent`, `HeadMovementRating`, `RoundTelemetry`, `RoundScorecard`, `CornermanSummary`.
 - **Pluggable adapters**:
   - `VoiceAdapter`: `isSupported()`, `unlock()`, `speak(text, options?)`, `stop()`.
-  - `SummaryAdapter`: `generateSummary({ telemetry, persona })` returning `Promise<CornermanSummary>`.
+  - `SummaryAdapter`: `generateSummary({ telemetry, persona, customEndpoint? })` returning `Promise<CornermanSummary>`.
+  - `FetchLike`: minimal DOM-free HTTP signature used by `HttpTtsVoiceAdapter` and `HttpLlmSummaryAdapter`.
 
-## Settings Schema & Migration (`src/core/settings.ts`)
+### `src/core/roundTimer.ts`
+- `RoundTimer`: pure timestamp-injected state machine supporting `60 | 120 | 180`s durations, 3-second hands-up countdown, pause/resume without counting paused time, `endEarly` (canceling `countdown` back to `idle` without `round_end`, or finalizing `active`/`paused` to `ended` with `round_end` and worked `elapsedActiveMs`), and read-only `getSnapshot(nowMs?)`.
+- Safely clamps or ignores `NaN`/`Infinity`/negative/non-monotonic timestamps, invalid state transitions, and large tab-background time jumps.
 
+### `src/core/analyzer.ts`
+- `BoxingAnalyzer`: processes timestamped `PoseFrame`s while gracefully ignoring invalid, low-visibility, `NaN`, zero-shoulder-width, or out-of-order frames.
+- **Guard discipline**: tracks non-punching wrist drops below chin/shoulder threshold over a sustained debounce window (~450ms), recording `GuardDropEvent`s and computing `guardDisciplinePercent` (0–100).
+- **Punch detection & pace**: combines shoulder-normalized 3D reach ratio, 3D elbow angle, wrist speed, refractory debouncing, and retraction hysteresis (preventing held extensions from double-counting), computing early vs. late half PPM and `paceDropOffPercent`.
+- **Lull detection**: detects 5+ second gaps without a punch (`lullCount`, `longestLullSeconds`) and emits `'lull'` cues.
+- **Head movement**: computes rolling window variance of nose position normalized by shoulder width, classifying `'low' | 'moderate' | 'high'` and flagging static head on the center line.
+- **Telemetry**: `getTelemetry(elapsedActiveMs?)` returns a clean JSON-serializable snapshot; `reset()` clears all internal state.
+
+### `src/core/cueScheduler.ts`
+- `CueScheduler`: enforces global cooldown (default `5500ms`) and per-issue cooldown (default `12000ms`), ranking candidates by category (`pacing` > `guard` > `lull` > `head_movement` > `positive`) and priority (`CUE_PRIORITY_RANK`).
+- Critical pacing warnings (`warning_30s`, `warning_10s`, or `bypassGlobalCooldown: true`) bypass the global cooldown while still respecting their own per-issue cooldown.
+
+### `src/core/voice.ts`
+- `VOICE_PERSONAS` & `VOICE_PERSONA_LIST`: pitch, rate, gender hint, and descriptions for all 5 personas (`default_male`, `default_female`, `old_school_cornerman`, `calm_technician`, `custom`).
+- `formatCueForPersona(cue, persona)`: formats cues into distinct persona-specific boxing phrasing with fallback to `cue.text`.
+- `NoopVoiceAdapter` and `HttpTtsVoiceAdapter` (sanitized endpoint, injectable `fetch`, `AbortController` timeout + `stop()` cancellation).
+
+### `src/core/summary.ts`
+- `DeterministicSummaryAdapter`: produces a 15–25s (~40–65 word) persona-flavored spoken breakdown, strengths, 1–2 actionable focuses, and `RoundScorecard` with letter grade.
+- `HttpLlmSummaryAdapter`: posts telemetry and persona to an LLM endpoint via injectable `fetch`, strictly validates the JSON response, keeps scorecard metrics authoritative, and falls back to `DeterministicSummaryAdapter` on misconfiguration, network error, HTTP error, timeout, or invalid payload.
+
+### `src/core/settings.ts`
 - `SETTINGS_VERSION = 1` with `SETTINGS_STORAGE_KEY = 'boxing-mate:settings'`.
-- `UserSettings` stores `version`, `roundDurationSeconds`, `voicePersona`, `customVoiceEndpoint`, `showPoseOverlay`, `recordRound`, `demoMode`, and `voiceEnabled`.
-- `migrateSettings(raw: unknown): UserSettings` is pure and exception-safe:
-  - Rejects non-record values (`null`, primitives, arrays, `Date`) and returns a fresh copy of `DEFAULT_SETTINGS`.
-  - Migrates legacy v0 keys (`durationMinutes: 1 | 2 | 3` -> `60 | 120 | 180`, `persona` -> `voicePersona`) when v1 keys are absent or legacy `version` is `0`/`undefined`.
-  - Validates durations strictly (`Number.isFinite` and `60 | 120 | 180`), personas against `VOICE_PERSONA_IDS`, booleans strictly (`typeof === 'boolean'`), and `customVoiceEndpoint` against bounded length (`<= 2048`), zero ASCII control chars/backslashes/whitespace, no embedded credentials, explicit `http://` / `https://` URLs, or same-origin relative `/` paths verified via WHATWG `URL`.
-  - Constructs a fresh object from allowlisted keys via `Object.prototype.hasOwnProperty.call` inside per-property guarded reads so prototype-pollution payloads (`__proto__`, `constructor`, `prototype`), throwing getters, and throwing `Proxy` traps isolate failures to individual fields without throwing or mutating `Object.prototype`.
-- `loadSettings(storage?)` and `saveSettings(settings, storage?)` accept a minimal `StorageLike` interface so core logic remains testable without DOM `window`.
+- `migrateSettings(raw: unknown): UserSettings` safely handles `null`/`undefined`, invalid types, legacy v0 shapes (`durationMinutes`, `persona`), prototype-pollution payloads, Proxy traps, and sanitizes `customVoiceEndpoint` (`<= 2048` chars, zero control chars/backslashes/whitespace, no credentials, explicit `http://`/`https://` or same-origin `/` paths).
+- `loadSettings(storage?)` and `saveSettings(settings, storage?)` accept a minimal `StorageLike` interface decoupled from DOM `window`.
 
 ## PWA Configuration
 
