@@ -10,21 +10,22 @@ Boxing Mate separates live, sub-second coaching feedback from reflective end-of-
 
 ```text
 Camera / Demo / Replay
-   └─▶ PoseTracker (src/runtime/)
+   └─▶ PoseTracker / DemoPoseGenerator (src/runtime/)
           └─▶ PoseFrame (timestampMs, landmarks)
                  └─▶ BoxingAnalyzer (src/core/analyzer.ts)
                         ├─▶ Telemetry Accumulator (RoundTelemetry)
                         └─▶ CoachingCue candidates
                                └─▶ CueScheduler (src/core/cueScheduler.ts)
                                       └─▶ formatCueForPersona (src/core/voice.ts)
-                                             └─▶ VoiceAdapter (src/runtime/)
+                                             └─▶ WebSpeechVoiceAdapter / HttpTtsVoiceAdapter
 ```
 
 - Runs strictly on-device with zero network round-trips during active rounds.
-- MediaPipe Pose Landmarker (`@mediapipe/tasks-vision`) emits normalized 33-point landmarks indexed via `POSE_LANDMARK` (`src/core/types.ts`).
+- MediaPipe Pose Landmarker (`@mediapipe/tasks-vision`) or `DemoPoseGenerator` emits normalized 33-point landmarks indexed via `POSE_LANDMARK` (`src/core/types.ts`).
 - `RoundTimer` (`src/core/roundTimer.ts`) drives the deterministic round phase (`idle` -> `countdown` (3s) -> `active` <-> `paused` -> `ended`) and emits `countdown_tick`, `round_start`, `warning_30s`, `warning_10s`, and `round_end` events.
 - `BoxingAnalyzer` (`src/core/analyzer.ts`) computes guard drops, left/right punch events and pace metrics, inactivity lulls, rolling head movement variance, and candidate cues while accumulating `RoundTelemetry`.
 - `CueScheduler` (`src/core/cueScheduler.ts`) enforces category/priority ordering and global/per-issue cooldowns so spoken cues remain crisp and non-overlapping.
+- Canvas rendering (`drawPoseOverlay`, `renderDemoBoxerScene`) runs imperatively in `requestAnimationFrame`; React HUD state commits only when displayed HUD values change (`isHudEqual`), preventing 30fps DOM churn.
 
 ### Loop 2 — End-of-Round Cornerman Summary Loop
 
@@ -36,7 +37,7 @@ Round Ended (timer 0:00 or early End Round)
                  └─▶ HttpLlmSummaryAdapter (pluggable LLM API w/ deterministic fallback)
                         └─▶ CornermanSummary (spokenText + RoundScorecard)
                                ├─▶ VoiceAdapter.speak(spokenText)
-                               └─▶ End-of-Round Summary Modal UI
+                               └─▶ SummaryModal (src/components/SummaryModal.tsx)
 ```
 
 - Executes once when a round transitions to `'ended'`.
@@ -48,8 +49,8 @@ Round Ended (timer 0:00 or early End Round)
 | Directory | Responsibility | Purity & Environment Rules |
 | --- | --- | --- |
 | `src/core/` | Domain types, settings migration, round timer, heuristics analyzer, cue scheduler, voice personas/HTTP TTS, summary adapters | **Pure TypeScript only.** Zero imports from `react`, `window`, `document`, MediaPipe runtime, or DOM APIs. Verified under Vitest `--environment node`. |
-| `src/runtime/` | Browser I/O adapters: camera & MediaPipe `PoseLandmarker`, Web Speech TTS, Web Audio bell synthesizer, Screen Wake Lock, `MediaRecorder` | Encapsulates browser APIs and user-gesture audio/speech unlocks behind clean interfaces. |
-| `src/components/` & `src/App.tsx` | Mobile portrait UI, HUD, camera mirror & overlay canvas, round controls, summary modal | Thin presentation layer wiring `src/runtime/` streams into `src/core/` state and rendering outputs. |
+| `src/runtime/` | Browser I/O adapters: camera & MediaPipe `PoseLandmarker`, `DemoPoseGenerator`, `WebSpeechVoiceAdapter`, `WebAudioBell`, `WakeLockManager`, `RoundRecorder` | Encapsulates browser APIs, gesture audio/speech unlocks, ObjectURL lifecycles, and safe feature-detection fallbacks. |
+| `src/components/` & `src/App.tsx` | Mobile portrait UI (`CameraStage`, `SummaryModal`), hand-wrap-friendly controls, HUD, rAF orchestration | Thin presentation layer wiring `src/runtime/` streams into `src/core/` state with full unmount cleanup. |
 
 ## Core Modules (`src/core/`)
 
@@ -92,7 +93,22 @@ Round Ended (timer 0:00 or early End Round)
 - `migrateSettings(raw: unknown): UserSettings` safely handles `null`/`undefined`, invalid types, legacy v0 shapes (`durationMinutes`, `persona`), prototype-pollution payloads, Proxy traps, and sanitizes `customVoiceEndpoint` (`<= 2048` chars, zero control chars/backslashes/whitespace, no credentials, explicit `http://`/`https://` or same-origin `/` paths).
 - `loadSettings(storage?)` and `saveSettings(settings, storage?)` accept a minimal `StorageLike` interface decoupled from DOM `window`.
 
+## Browser Runtime (`src/runtime/`)
+
+- `src/runtime/webAudioBell.ts`: `WebAudioBell` synthesizes countdown beeps, harmonic ring bells (`ringRoundStart`, `ringRoundEnd`), and the 10-second wooden clapper (`playTenSecondClapper`), with synchronous user-gesture unlock and safe no-op fallback if `AudioContext` is absent.
+- `src/runtime/webSpeechVoice.ts`: `WebSpeechVoiceAdapter` wraps `window.speechSynthesis` behind `VoiceAdapter`, mapping personas to pitch/rate/voice selection and unlocking speech synchronously inside the Start Round tap.
+- `src/runtime/wakeLock.ts`: `WakeLockManager` acquires `'screen'` wake locks during active rounds with `requestEpoch` isolation (releasing stale/superseded sentinels immediately), automatically re-acquires on `visibilitychange`, and cleans up all sentinel/document listeners on `release()`/`dispose()`.
+- `src/runtime/recorder.ts`: `RoundRecorder` wraps `MediaRecorder` with MIME fallback, enforces a bounded stop timeout (`stopTimeoutMs`), settles pending `stop()` calls on `revoke()`/`dispose()`, and guarantees `URL.revokeObjectURL` cleanup.
+- `src/runtime/demoPoseGenerator.ts`: `DemoPoseGenerator` produces deterministic 33-landmark shadowboxing frames (jabs, crosses, head slips, guard drop, and inactivity lull) plus `renderDemoBoxerScene` canvas visualization.
+- `src/runtime/poseTracker.ts`: `PoseTracker` wraps `@mediapipe/tasks-vision` `PoseLandmarker` (`runningMode: 'VIDEO'`, `numPoses: 1`, GPU->CPU fallback), exports `requestCameraStream` with permission/device fallback guidance, and `drawPoseOverlay` for mirrored canvas skeleton rendering.
+
+## Mobile-First UI (`src/components/`, `src/App.tsx`, `src/index.css`)
+
+- **Palette & Typography**: Matte obsidian (`#0b0d10`), elevated charcoal (`#12161c`), chalk white (`#f4f6f8`), boxing crimson (`#e11d48`), amber (`#f59e0b`), emerald (`#10b981`), with `tabular-nums` on round clock and telemetry metrics.
+- **`CameraStage` (`src/components/CameraStage.tsx`)**: Camera / Demo / Replay source mode switcher, mirrored video + canvas overlay, 3s `HANDS UP` countdown overlay, live HUD, coaching cue banner, and fallback Demo Mode button on camera/model error.
+- **`SummaryModal` (`src/components/SummaryModal.tsx`)**: Accessible dialog auto-speaking the cornerman breakdown with Replay/Stop Audio toggle, scorecard grid, strengths & next-round focuses, optional video download, and large 56px `Next Round` / `Done` actions.
+
 ## PWA Configuration
 
-- `index.html` configures `viewport-fit=cover`, `theme-color`, Apple standalone web app metadata, and links `/manifest.webmanifest` and `/icon.svg`.
+- `index.html` configures `viewport-fit=cover`, `theme-color` (`#0b0d10`), Apple standalone web app metadata, and links `/manifest.webmanifest` and `/icon.svg`.
 - `public/manifest.webmanifest` sets `display: "standalone"`, `orientation: "portrait"`, and vector SVG icons for `"any"` and `"maskable"` purposes.
