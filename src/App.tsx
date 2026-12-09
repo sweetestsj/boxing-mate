@@ -2,13 +2,19 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { BoxingAnalyzer } from './core/analyzer';
 import { CueScheduler } from './core/cueScheduler';
 import { RoundTimer, type RoundTimerEvent } from './core/roundTimer';
-import { loadSettings, saveSettings, type UserSettings } from './core/settings';
+import {
+  loadSettings,
+  sanitizeCustomVoiceEndpoint,
+  saveSettings,
+  type UserSettings,
+} from './core/settings';
 import {
   DeterministicSummaryAdapter,
   HttpLlmSummaryAdapter,
 } from './core/summary';
 import {
   ROUND_DURATIONS_SECONDS,
+  VOICE_BACKENDS,
   type CoachingCue,
   type CornermanSummary,
   type PoseFrame,
@@ -16,10 +22,10 @@ import {
   type RoundPhase,
   type SummaryAdapter,
   type VoiceAdapter,
+  type VoiceBackend,
   type VoicePersonaId,
 } from './core/types';
 import {
-  HttpTtsVoiceAdapter,
   NoopVoiceAdapter,
   VOICE_PERSONA_LIST,
   formatCueForPersona,
@@ -38,9 +44,10 @@ import {
 import { RoundRecorder } from './runtime/recorder';
 import { WakeLockManager } from './runtime/wakeLock';
 import { WebAudioBell } from './runtime/webAudioBell';
-import { WebSpeechVoiceAdapter } from './runtime/webSpeechVoice';
+import { HybridVoiceAdapter } from './runtime/hybridVoice';
 
 export interface AppProps {
+  voiceAdapter?: VoiceAdapter;
   voiceAdapterFactory?: (settings: UserSettings) => VoiceAdapter;
   summaryAdapter?: SummaryAdapter;
   bell?: WebAudioBell;
@@ -48,6 +55,63 @@ export interface AppProps {
   recorder?: RoundRecorder;
   poseTracker?: PoseTracker;
   now?: () => number;
+}
+
+type ServerHealthState =
+  | { online: true; llmProvider: string; ttsProvider: string }
+  | { online: false };
+
+const VOICE_BACKEND_LABELS: Readonly<Record<VoiceBackend, string>> = {
+  auto: 'Auto (Server -> Browser)',
+  browser: 'Browser Only',
+  custom: 'Custom Endpoint',
+};
+
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sanitizeProviderLabel(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') {
+    return fallback;
+  }
+  const trimmed = raw.trim();
+  if (
+    trimmed === '' ||
+    trimmed === 'none' ||
+    trimmed.length > 32 ||
+    CONTROL_CHAR_RE.test(trimmed)
+  ) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+function parseHealthStatus(payload: unknown): ServerHealthState | null {
+  if (!isPlainRecord(payload) || payload.ok !== true) {
+    return null;
+  }
+  const llm = isPlainRecord(payload.llm) ? payload.llm : null;
+  const tts = isPlainRecord(payload.tts) ? payload.tts : null;
+  const llmProvider =
+    llm && llm.configured === true
+      ? sanitizeProviderLabel(llm.provider, 'deterministic')
+      : 'deterministic';
+  const ttsProvider =
+    tts && tts.configured === true
+      ? sanitizeProviderLabel(tts.provider, 'browser')
+      : 'browser';
+  return {
+    online: true,
+    llmProvider,
+    ttsProvider,
+  };
 }
 
 interface HudState {
@@ -80,15 +144,11 @@ function defaultCreateVoiceAdapter(settings: UserSettings): VoiceAdapter {
   if (!settings.voiceEnabled) {
     return new NoopVoiceAdapter();
   }
-  if (
-    settings.voicePersona === 'custom' &&
-    settings.customVoiceEndpoint.trim() !== ''
-  ) {
-    return new HttpTtsVoiceAdapter({
-      endpoint: settings.customVoiceEndpoint,
-    });
-  }
-  return new WebSpeechVoiceAdapter();
+  return new HybridVoiceAdapter({
+    backend: settings.voiceBackend,
+    endpoint: '/api/tts',
+    customEndpoint: settings.customVoiceEndpoint,
+  });
 }
 
 function isHudEqual(a: HudState, b: HudState): boolean {
@@ -107,6 +167,7 @@ function isHudEqual(a: HudState, b: HudState): boolean {
 }
 
 export function App({
+  voiceAdapter: injectedVoiceAdapter,
   voiceAdapterFactory,
   summaryAdapter: injectedSummaryAdapter,
   bell: injectedBell,
@@ -124,6 +185,9 @@ export function App({
   const [poseStatusMessage, setPoseStatusMessage] = useState<string | null>(null);
   const [replayFileName, setReplayFileName] = useState<string | null>(null);
   const [replayVideoUrl, setReplayVideoUrl] = useState<string | null>(null);
+  const [serverHealth, setServerHealth] = useState<ServerHealthState>({
+    online: false,
+  });
 
   const [summary, setSummary] = useState<CornermanSummary | null>(null);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
@@ -200,10 +264,14 @@ export function App({
   const ownsWakeLockRef = useRef<boolean>(!injectedWakeLock);
 
   const voiceRef = useRef<VoiceAdapter | null>(null);
+  const ownsVoiceRef = useRef<boolean>(false);
   if (!voiceRef.current) {
-    voiceRef.current = voiceAdapterFactory
-      ? voiceAdapterFactory(settings)
-      : defaultCreateVoiceAdapter(settings);
+    ownsVoiceRef.current = !injectedVoiceAdapter && !voiceAdapterFactory;
+    voiceRef.current =
+      injectedVoiceAdapter ??
+      (voiceAdapterFactory
+        ? voiceAdapterFactory(settings)
+        : defaultCreateVoiceAdapter(settings));
   }
 
   const cameraStreamRef = useRef<MediaStream | null>(null);
@@ -243,6 +311,45 @@ export function App({
     [],
   );
 
+  // Probe server readiness (/api/health) on mount with AbortController cleanup
+  useEffect(() => {
+    if (typeof globalThis.fetch !== 'function') {
+      return;
+    }
+    let cancelled = false;
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+
+    void (async () => {
+      try {
+        const response = await globalThis.fetch('/api/health', {
+          method: 'GET',
+          signal: controller?.signal,
+        });
+        if (cancelled || !response.ok) {
+          return;
+        }
+        const payload: unknown = await response.json();
+        if (cancelled) {
+          return;
+        }
+        const parsed = parseHealthStatus(payload);
+        if (parsed) {
+          setServerHealth(parsed);
+        }
+      } catch {
+        if (!cancelled) {
+          setServerHealth({ online: false });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller?.abort();
+    };
+  }, []);
+
   // Rebuild VoiceAdapter only when voice settings or factory change after mount
   useEffect(() => {
     if (!voiceMountedRef.current) {
@@ -250,14 +357,23 @@ export function App({
       return;
     }
     const previous = voiceRef.current;
+    const ownedPrevious = ownsVoiceRef.current;
     previous?.stop();
-    voiceRef.current = voiceAdapterFactory
-      ? voiceAdapterFactory(settings)
-      : defaultCreateVoiceAdapter(settings);
+    if (ownedPrevious) {
+      (previous as { dispose?: () => void } | null)?.dispose?.();
+    }
+    ownsVoiceRef.current = !injectedVoiceAdapter && !voiceAdapterFactory;
+    voiceRef.current =
+      injectedVoiceAdapter ??
+      (voiceAdapterFactory
+        ? voiceAdapterFactory(settings)
+        : defaultCreateVoiceAdapter(settings));
   }, [
     settings.voiceEnabled,
     settings.voicePersona,
+    settings.voiceBackend,
     settings.customVoiceEndpoint,
+    injectedVoiceAdapter,
     voiceAdapterFactory,
   ]);
 
@@ -377,6 +493,9 @@ export function App({
       }
       summarySpeechEpochRef.current += 1;
       voiceRef.current?.stop();
+      if (ownsVoiceRef.current) {
+        (voiceRef.current as { dispose?: () => void } | null)?.dispose?.();
+      }
       if (ownsBellRef.current) {
         bellRef.current.dispose();
       }
@@ -893,6 +1012,38 @@ export function App({
     speakSummaryText(summary.spokenText, settings);
   };
 
+  const handleTestVoice = () => {
+    if (!settings.voiceEnabled || !voiceRef.current) {
+      return;
+    }
+    voiceRef.current.unlock();
+    const previewCue = formatCueForPersona(
+      {
+        id: 'voice-preview',
+        category: 'positive',
+        priority: 'medium',
+        text: 'Cornerman ready. Keep your guard tight and snap your jab.',
+        timestampMs: 0,
+        issueKey: 'good_rhythm',
+      },
+      settings.voicePersona,
+    );
+    void Promise.resolve(
+      voiceRef.current.speak(previewCue, {
+        persona: settings.voicePersona,
+        customEndpoint: settings.customVoiceEndpoint,
+      }),
+    ).catch(() => {});
+  };
+
+  const showCustomEndpointInput =
+    settings.voiceBackend === 'custom' ||
+    (settings.voiceBackend === 'auto' && settings.voicePersona === 'custom');
+  const hasInvalidCustomEndpoint =
+    showCustomEndpointInput &&
+    settings.customVoiceEndpoint.trim() !== '' &&
+    sanitizeCustomVoiceEndpoint(settings.customVoiceEndpoint) === '';
+
   const isRoundRunning =
     hud.phase === 'countdown' ||
     hud.phase === 'active' ||
@@ -1007,7 +1158,30 @@ export function App({
             </select>
           </div>
 
-          {settings.voicePersona === 'custom' && (
+          <div className="setting-row">
+            <label htmlFor="voice-backend-select" className="setting-label">
+              Voice Backend
+            </label>
+            <select
+              id="voice-backend-select"
+              className="select-input"
+              value={settings.voiceBackend}
+              onChange={(event) =>
+                updateSettings((prev) => ({
+                  ...prev,
+                  voiceBackend: event.target.value as VoiceBackend,
+                }))
+              }
+            >
+              {VOICE_BACKENDS.map((backend) => (
+                <option key={backend} value={backend}>
+                  {VOICE_BACKEND_LABELS[backend]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {showCustomEndpointInput && (
             <div className="setting-row setting-row-stack">
               <label htmlFor="custom-endpoint-input" className="setting-label">
                 Custom TTS Endpoint
@@ -1025,8 +1199,33 @@ export function App({
                   }))
                 }
               />
+              {hasInvalidCustomEndpoint && (
+                <span className="input-hint-error" role="status">
+                  Use https://, http://, or a relative /api/tts path.
+                </span>
+              )}
             </div>
           )}
+
+          <div className="setting-row server-status-row">
+            <span
+              className="server-status-text"
+              role="status"
+              aria-label="Server status"
+            >
+              {serverHealth.online
+                ? `Server: LLM ${serverHealth.llmProvider} · TTS ${serverHealth.ttsProvider}`
+                : 'Offline: Deterministic + Web Speech'}
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-compact"
+              disabled={!settings.voiceEnabled}
+              onClick={handleTestVoice}
+            >
+              Test Voice
+            </button>
+          </div>
 
           <div className="toggles-grid">
             <button

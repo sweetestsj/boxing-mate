@@ -18,7 +18,14 @@ import {
   loadServerConfig,
   parseDotEnv,
   resolveLlmStatus,
+  resolveTtsStatus,
 } from '../config.js';
+import {
+  MAX_TTS_AUDIO_BYTES,
+  synthesizeServerSpeech,
+  validateAudioContentType,
+  type TtsFetchLike,
+} from '../tts.js';
 
 function makeTelemetry(overrides: Partial<RoundTelemetry> = {}): RoundTelemetry {
   return {
@@ -210,6 +217,62 @@ describe('server/config (.env & ServerConfig)', () => {
       configured: false,
       provider: 'none',
     });
+
+    // TTS config precedence (local > elevenlabs > openai > none) & sanitization
+    const ttsLocalConfig = loadServerConfig({
+      cwd: tempDir,
+      loadDotEnv: false,
+      env: {
+        LOCAL_TTS_URL: 'http://127.0.0.1:8880/v1/audio/speech',
+        ELEVENLABS_API_KEY: 'el-key',
+        OPENAI_API_KEY: 'sk-key',
+        ELEVENLABS_VOICE_ID: '../bad-traversal',
+        ELEVENLABS_VOICE_ID_OLD_SCHOOL_CORNERMAN: 'custom_cornerman_voice',
+        TTS_TIMEOUT_MS: '3000000000',
+      },
+    });
+    expect(resolveTtsStatus(ttsLocalConfig)).toEqual({
+      configured: true,
+      provider: 'local',
+    });
+    expect(ttsLocalConfig.elevenLabsVoiceId).toBe('');
+    expect(ttsLocalConfig.elevenLabsPersonaVoices.old_school_cornerman).toBe(
+      'custom_cornerman_voice',
+    );
+    expect(ttsLocalConfig.ttsTimeoutMs).toBe(2_147_483_647);
+
+    const ttsElevenLabsConfig = loadServerConfig({
+      cwd: tempDir,
+      loadDotEnv: false,
+      env: {
+        LOCAL_TTS_URL: 'http://user:pass@127.0.0.1:8880/v1/audio/speech',
+        ELEVENLABS_API_KEY: 'el-key',
+        OPENAI_API_KEY: 'sk-key',
+      },
+    });
+    expect(ttsElevenLabsConfig.localTtsUrl).toBe('');
+    expect(resolveTtsStatus(ttsElevenLabsConfig)).toEqual({
+      configured: true,
+      provider: 'elevenlabs',
+    });
+
+    const ttsOpenAiConfig = loadServerConfig({
+      cwd: tempDir,
+      loadDotEnv: false,
+      env: {
+        OPENAI_API_KEY: 'sk-key',
+      },
+    });
+    expect(resolveTtsStatus(ttsOpenAiConfig)).toEqual({
+      configured: true,
+      provider: 'openai',
+    });
+    expect(
+      resolveTtsStatus({ ...ttsOpenAiConfig, ttsProvider: 'none' }),
+    ).toEqual({
+      configured: false,
+      provider: 'none',
+    });
   });
 });
 
@@ -256,6 +319,10 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
         llmProvider: 'auto',
         geminiApiKey: 'AIzaSuperSecretKeyNeverLeak',
         openaiApiKey: 'sk-OpenAiSecretNeverLeak',
+        ttsProvider: 'auto',
+        localTtsUrl: 'http://127.0.0.1:8880/v1/audio/speech',
+        localTtsApiKey: 'local-secret-never-leak',
+        elevenLabsApiKey: 'el-secret-never-leak',
       },
     });
 
@@ -264,12 +331,15 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     const bodyText = await res.text();
     expect(bodyText).not.toContain('AIzaSuperSecretKeyNeverLeak');
     expect(bodyText).not.toContain('sk-OpenAiSecretNeverLeak');
+    expect(bodyText).not.toContain('local-secret-never-leak');
+    expect(bodyText).not.toContain('el-secret-never-leak');
+    expect(bodyText).not.toContain('8880');
 
     expect(JSON.parse(bodyText)).toEqual({
       ok: true,
       port,
       llm: { configured: true, provider: 'gemini' },
-      tts: { configured: false, provider: 'none' },
+      tts: { configured: true, provider: 'local' },
     });
 
     const postHealth = await fetch(`${baseUrl}/api/health`, { method: 'POST' });
@@ -894,6 +964,333 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
         path: badPath,
       });
       expect(protocolRelative.statusCode).toBe(400);
+    }
+  });
+
+  it('synthesizes speech via ElevenLabs, OpenAI, and Local TTS on POST /api/tts', async () => {
+    const sampleBytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x01]);
+    const sampleMp3 = Buffer.from(sampleBytes);
+
+    // 1. ElevenLabs
+    const elCalls: Array<{ url: string; headers?: Record<string, string>; body?: string }> =
+      [];
+    const elFetch: TtsFetchLike = async (url, init) => {
+      elCalls.push({ url, headers: init?.headers, body: init?.body });
+      return {
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg; charset=binary' },
+        arrayBuffer: async () => sampleBytes.buffer.slice(0),
+      };
+    };
+    const elServer = await startServer({
+      config: {
+        ttsProvider: 'elevenlabs',
+        elevenLabsApiKey: 'el-secret-key',
+        elevenLabsModelId: 'eleven_flash_v2_5',
+        elevenLabsPersonaVoices: { old_school_cornerman: 'VoiceCornerman99' },
+      },
+      ttsFetch: elFetch,
+    });
+    const elRes = await fetch(`${elServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: 'Hands up, kid!',
+        persona: 'old_school_cornerman',
+      }),
+    });
+    expect(elRes.status).toBe(200);
+    expect(elRes.headers.get('content-type')).toBe('audio/mpeg');
+    expect(elRes.headers.get('cache-control')).toBe('no-store');
+    expect(Buffer.from(await elRes.arrayBuffer())).toEqual(sampleMp3);
+    expect(elCalls[0].url).toBe(
+      'https://api.elevenlabs.io/v1/text-to-speech/VoiceCornerman99',
+    );
+    expect(elCalls[0].headers?.['xi-api-key']).toBe('el-secret-key');
+    expect(JSON.parse(elCalls[0].body ?? '{}')).toEqual({
+      text: 'Hands up, kid!',
+      model_id: 'eleven_flash_v2_5',
+    });
+
+    // 2. OpenAI TTS
+    const oaiCalls: Array<{ url: string; headers?: Record<string, string>; body?: string }> =
+      [];
+    const oaiFetch: TtsFetchLike = async (url, init) => {
+      oaiCalls.push({ url, headers: init?.headers, body: init?.body });
+      return {
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg' },
+        arrayBuffer: async () => sampleBytes.buffer.slice(0),
+      };
+    };
+    const oaiServer = await startServer({
+      config: {
+        ttsProvider: 'openai',
+        openaiApiKey: 'sk-openai-tts-key',
+        openaiTtsModel: 'gpt-4o-mini-tts',
+      },
+      ttsFetch: oaiFetch,
+    });
+    const oaiRes = await fetch(`${oaiServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: 'Crisp jab-cross.',
+        persona: 'default_female',
+      }),
+    });
+    expect(oaiRes.status).toBe(200);
+    expect(oaiCalls[0].url).toBe('https://api.openai.com/v1/audio/speech');
+    expect(oaiCalls[0].headers?.Authorization).toBe('Bearer sk-openai-tts-key');
+    expect(JSON.parse(oaiCalls[0].body ?? '{}')).toEqual({
+      model: 'gpt-4o-mini-tts',
+      input: 'Crisp jab-cross.',
+      voice: 'nova',
+      response_format: 'mp3',
+    });
+
+    // 3. Local Mac mini TTS
+    const localCalls: Array<{ url: string; headers?: Record<string, string>; body?: string }> =
+      [];
+    const localFetch: TtsFetchLike = async (url, init) => {
+      localCalls.push({ url, headers: init?.headers, body: init?.body });
+      return {
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+        arrayBuffer: async () => sampleBytes.buffer.slice(0),
+      };
+    };
+    const localServer = await startServer({
+      config: {
+        ttsProvider: 'local',
+        localTtsUrl: 'http://127.0.0.1:8880/v1/audio/speech',
+        localTtsApiKey: 'local-token',
+        localTtsModel: 'kokoro',
+      },
+      ttsFetch: localFetch,
+    });
+    const localRes = await fetch(`${localServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: 'Keep moving off the line.',
+        persona: 'calm_technician',
+      }),
+    });
+    expect(localRes.status).toBe(200);
+    expect(localRes.headers.get('content-type')).toBe('audio/wav');
+    expect(localCalls[0].url).toBe('http://127.0.0.1:8880/v1/audio/speech');
+    expect(localCalls[0].headers?.Authorization).toBe('Bearer local-token');
+    expect(JSON.parse(localCalls[0].body ?? '{}')).toEqual({
+      model: 'kokoro',
+      input: 'Keep moving off the line.',
+      voice: 'echo',
+      persona: 'calm_technician',
+      response_format: 'mp3',
+    });
+  });
+
+  it('validates /api/tts inputs, enforces 503/413/400/405/502/504, and caps upstream audio size', async () => {
+    // 1. Unconfigured -> 503
+    const unconfigured = await startServer({ config: { ttsProvider: 'none' } });
+    const res503 = await fetch(`${unconfigured.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Keep hands high', persona: 'default_male' }),
+    });
+    expect(res503.status).toBe(503);
+
+    // 2. Method not allowed -> 405
+    const res405 = await fetch(`${unconfigured.baseUrl}/api/tts`, {
+      method: 'GET',
+    });
+    expect(res405.status).toBe(405);
+    expect(res405.headers.get('allow')).toBe('POST');
+
+    // 3. Invalid JSON / empty / control chars / >1200 chars / invalid persona -> 400
+    const badJson = await fetch(`${unconfigured.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{bad',
+    });
+    expect(badJson.status).toBe(400);
+
+    for (const badBody of [
+      { text: '   ', persona: 'default_male' },
+      { text: 'Hello\u0000World', persona: 'default_male' },
+      { text: 'Hello\nWorld', persona: 'default_male' },
+      { text: 'a'.repeat(1201), persona: 'default_male' },
+      { text: 'Valid text', persona: 'unknown_persona' },
+    ]) {
+      const badRes = await fetch(`${unconfigured.baseUrl}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(badBody),
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 4. Oversized > 16KB chunked request -> 413 without ECONNRESET
+    const hugeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode('z'.repeat(8192));
+        for (let i = 0; i < 4; i += 1) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const res413 = await fetch(`${unconfigured.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: hugeStream,
+      duplex: 'half',
+    } as RequestInit & { duplex: 'half' });
+    expect(res413.status).toBe(413);
+
+    // 5. Upstream timeout -> 504 with AbortController triggered
+    let aborted = false;
+    const timeoutServer = await startServer({
+      config: {
+        ttsProvider: 'openai',
+        openaiApiKey: 'sk-secret-timeout',
+        ttsTimeoutMs: 40,
+      },
+      ttsFetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            aborted = true;
+            reject(new Error('Aborted'));
+          });
+        }),
+    });
+    const res504 = await fetch(`${timeoutServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Timeout test', persona: 'default_male' }),
+    });
+    expect(res504.status).toBe(504);
+    expect(aborted).toBe(true);
+    expect(await res504.text()).not.toContain('sk-secret-timeout');
+
+    // 6. Upstream non-audio Content-Type, non-2xx, and >5MB audio -> 502 without leaking secrets
+    const badContentTypeServer = await startServer({
+      config: { ttsProvider: 'openai', openaiApiKey: 'sk-do-not-leak' },
+      ttsFetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+        arrayBuffer: async () => new ArrayBuffer(10),
+      }),
+    });
+    const resBadMime = await fetch(`${badContentTypeServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Test', persona: 'default_male' }),
+    });
+    expect(resBadMime.status).toBe(502);
+    expect(await resBadMime.text()).not.toContain('sk-do-not-leak');
+
+    const oversizedAudioServer = await startServer({
+      config: { ttsProvider: 'openai', openaiApiKey: 'sk-secret' },
+      ttsFetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: {
+          'content-type': 'audio/mpeg',
+          'content-length': String(MAX_TTS_AUDIO_BYTES + 1),
+        },
+        arrayBuffer: async () => new ArrayBuffer(10),
+      }),
+    });
+    const resOversizedAudio = await fetch(
+      `${oversizedAudioServer.baseUrl}/api/tts`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Test', persona: 'default_male' }),
+      },
+    );
+    expect(resOversizedAudio.status).toBe(502);
+
+    // Streaming >5MB audio without Content-Length header -> 502
+    const oversizedStreamServer = await startServer({
+      config: { ttsProvider: 'openai', openaiApiKey: 'sk-secret' },
+      ttsFetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            const chunk = new Uint8Array(1024 * 1024);
+            for (let i = 0; i < 6; i += 1) {
+              controller.enqueue(chunk);
+            }
+            controller.close();
+          },
+        }),
+      }),
+    });
+    const resOversizedStream = await fetch(
+      `${oversizedStreamServer.baseUrl}/api/tts`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Test', persona: 'default_male' }),
+      },
+    );
+    expect(resOversizedStream.status).toBe(502);
+
+    // Regression tests for tainted/malformed audio Content-Type headers
+    expect(validateAudioContentType('audio/mpeg; charset=binary')).toBe(
+      'audio/mpeg',
+    );
+    expect(validateAudioContentType('application/octet-stream')).toBe(
+      'application/octet-stream',
+    );
+    for (const badMime of [
+      'audio/mpeg\r\nSet-Cookie: x=1',
+      'audio/',
+      'audio/mpeg, text/html',
+      'audio/svg+xml',
+      'audio/mp3; charset=utf-8\nEvil: 1',
+    ]) {
+      expect(validateAudioContentType(badMime)).toBeNull();
+      await expect(
+        synthesizeServerSpeech(
+          { text: 'Test', persona: 'default_male' },
+          loadServerConfig({
+            loadDotEnv: false,
+            env: { TTS_PROVIDER: 'openai', OPENAI_API_KEY: 'sk-test' },
+          }),
+          async () => ({
+            ok: true,
+            status: 200,
+            headers: { 'content-type': badMime },
+            arrayBuffer: async () => new ArrayBuffer(8),
+          }),
+        ),
+      ).rejects.toThrow(/non-audio/i);
+
+      let currentMime = badMime;
+      const badMimeServer = await startServer({
+        config: { ttsProvider: 'openai', openaiApiKey: 'sk-test' },
+        ttsFetch: async () => ({
+          ok: true,
+          status: 200,
+          headers: { 'content-type': currentMime },
+          arrayBuffer: async () => new ArrayBuffer(8),
+        }),
+      });
+      const resBad = await fetch(`${badMimeServer.baseUrl}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Test', persona: 'default_male' }),
+      });
+      expect(resBad.status).toBe(502);
     }
   });
 });

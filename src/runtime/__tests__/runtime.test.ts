@@ -11,6 +11,12 @@ import {
 import { RoundRecorder, type MediaRecorderLike } from '../recorder';
 import { WakeLockManager, type WakeLockSentinelLike } from '../wakeLock';
 import { WebAudioBell, type AudioContextLike } from '../webAudioBell';
+import type { FetchLike, VoiceAdapter } from '../../core/types';
+import {
+  HybridVoiceAdapter,
+  type HybridAudioBufferSourceNodeLike,
+  type HybridAudioContextLike,
+} from '../hybridVoice';
 import {
   WebSpeechVoiceAdapter,
   type SpeechSynthesisLike,
@@ -607,5 +613,378 @@ describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
     });
     expect(denied.stream).toBeNull();
     expect(denied.errorMessage).toContain('Demo Mode');
+  });
+});
+
+describe('HybridVoiceAdapter', () => {
+  function createFakeAudioContext(options?: {
+    decodeFn?: (buf: ArrayBuffer) => Promise<unknown>;
+  }) {
+    const sources: HybridAudioBufferSourceNodeLike[] = [];
+    let resumed = 0;
+    let closed = false;
+    let startCount = 0;
+    let stopCount = 0;
+
+    const ctx: HybridAudioContextLike = {
+      currentTime: 0,
+      sampleRate: 44100,
+      state: 'suspended',
+      destination: {},
+      async resume() {
+        resumed += 1;
+        (ctx as { state: string }).state = 'running';
+      },
+      async close() {
+        closed = true;
+      },
+      createGain() {
+        return {
+          gain: { value: 0, setValueAtTime() {} },
+          connect() {},
+        };
+      },
+      createBuffer() {
+        return {};
+      },
+      createBufferSource() {
+        const src: HybridAudioBufferSourceNodeLike = {
+          buffer: null,
+          onended: null,
+          connect() {},
+          start() {
+            startCount += 1;
+          },
+          stop() {
+            stopCount += 1;
+          },
+          disconnect() {},
+        };
+        sources.push(src);
+        return src;
+      },
+      decodeAudioData:
+        options?.decodeFn ??
+        (async () => ({
+          duration: 0.5,
+        })),
+    };
+
+    return {
+      ctx,
+      sources,
+      getMetrics: () => ({ resumed, closed, startCount, stopCount }),
+    };
+  }
+
+  function createFakeFallbackVoice() {
+    const calls: string[] = [];
+    let unlocked = 0;
+    let stopped = 0;
+    let disposed = false;
+
+    const adapter: VoiceAdapter & { dispose(): void } = {
+      id: 'fake-speech',
+      isSupported: () => true,
+      unlock() {
+        unlocked += 1;
+      },
+      async speak(text) {
+        calls.push(text);
+      },
+      stop() {
+        stopped += 1;
+      },
+      dispose() {
+        disposed = true;
+      },
+    };
+
+    return {
+      adapter,
+      calls,
+      getMetrics: () => ({ unlocked, stopped, disposed }),
+    };
+  }
+
+  it('unlocks both Web Audio and fallback speech synchronously and plays /api/tts audio in auto mode', async () => {
+    const audioRig = createFakeAudioContext();
+    const fallbackRig = createFakeFallbackVoice();
+    const fetchCalls: Array<{ url: string; body?: string }> = [];
+
+    const fakeFetch: FetchLike = async (url, init) => {
+      fetchCalls.push({ url, body: init?.body });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+      };
+    };
+
+    const adapter = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: fakeFetch,
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+
+    expect(adapter.isSupported()).toBe(true);
+    adapter.unlock();
+    expect(audioRig.getMetrics().resumed).toBe(1);
+    expect(audioRig.getMetrics().startCount).toBe(1); // primer buffer
+    expect(fallbackRig.getMetrics().unlocked).toBe(1);
+
+    const speakPromise = adapter.speak('Snap that jab!', {
+      persona: 'old_school_cornerman',
+    });
+
+    // Wait for fetch + decodeAudioData to schedule playback source
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(2);
+    });
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0].url).toBe('/api/tts');
+    expect(JSON.parse(fetchCalls[0].body ?? '{}')).toMatchObject({
+      text: 'Snap that jab!',
+      persona: 'old_school_cornerman',
+    });
+
+    // Complete Web Audio source playback
+    audioRig.sources[1].onended?.();
+    await speakPromise;
+    expect(fallbackRig.calls).toEqual([]);
+
+    adapter.dispose();
+    expect(audioRig.getMetrics().closed).toBe(true);
+    expect(fallbackRig.getMetrics().disposed).toBe(true);
+    expect(adapter.isSupported()).toBe(false);
+  });
+
+  it('falls back cleanly to WebSpeechVoiceAdapter on HTTP 503, network errors, and decode failures', async () => {
+    const fallbackRig = createFakeFallbackVoice();
+
+    // 1. 503 unconfigured server TTS
+    const audioRig1 = createFakeAudioContext();
+    const on503 = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: async () => ({
+        ok: false,
+        status: 503,
+        json: async () => ({ error: 'unconfigured' }),
+      }),
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig1.ctx,
+    });
+    await on503.speak('Hands up!', { persona: 'default_male' });
+    expect(fallbackRig.calls).toEqual(['Hands up!']);
+
+    // 2. Network rejection
+    const onOffline = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: async () => {
+        throw new Error('Offline');
+      },
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig1.ctx,
+    });
+    await onOffline.speak('Move your head!', { persona: 'default_female' });
+    expect(fallbackRig.calls).toEqual(['Hands up!', 'Move your head!']);
+
+    // 3. decodeAudioData failure
+    const failingDecodeRig = createFakeAudioContext({
+      decodeFn: async () => {
+        throw new Error('Corrupt MP3');
+      },
+    });
+    const onDecodeErr = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        arrayBuffer: async () => new ArrayBuffer(8),
+      }),
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => failingDecodeRig.ctx,
+    });
+    await onDecodeErr.speak('Finish strong!', { persona: 'calm_technician' });
+    expect(fallbackRig.calls).toEqual([
+      'Hands up!',
+      'Move your head!',
+      'Finish strong!',
+    ]);
+  });
+
+  it('respects browser and custom backend routing modes', async () => {
+    const audioRig = createFakeAudioContext();
+    const fallbackRig = createFakeFallbackVoice();
+    const fetchUrls: string[] = [];
+
+    const fakeFetch: FetchLike = async (url) => {
+      fetchUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        arrayBuffer: async () => new ArrayBuffer(4),
+      };
+    };
+
+    // Browser mode skips HTTP TTS completely even when persona is 'custom' with customEndpoint
+    const browserOnly = new HybridVoiceAdapter({
+      backend: 'browser',
+      customEndpoint: 'https://tts.example.com/speak',
+      fetch: fakeFetch,
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+    await browserOnly.speak('Browser only cue', {
+      persona: 'custom',
+      customEndpoint: 'https://tts.example.com/speak',
+    });
+    expect(fetchUrls).toEqual([]);
+    expect(fallbackRig.calls).toEqual(['Browser only cue']);
+
+    // Auto mode routes persona === 'custom' to customEndpoint when valid, and default personas to /api/tts
+    const autoWithCustom = new HybridVoiceAdapter({
+      backend: 'auto',
+      customEndpoint: 'https://auto-custom.example.com/tts',
+      fetch: fakeFetch,
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+    const pAutoDefault = autoWithCustom.speak('Default persona cue', {
+      persona: 'default_male',
+    });
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(1);
+    });
+    audioRig.sources[0].onended?.();
+    await pAutoDefault;
+
+    const pAutoCustom = autoWithCustom.speak('Custom persona cue', {
+      persona: 'custom',
+    });
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(2);
+    });
+    audioRig.sources[1].onended?.();
+    await pAutoCustom;
+    expect(fetchUrls).toEqual([
+      '/api/tts',
+      'https://auto-custom.example.com/tts',
+    ]);
+
+    // Custom mode posts to customEndpoint (never /api/tts) for any persona
+    fetchUrls.length = 0;
+    const customMode = new HybridVoiceAdapter({
+      backend: 'custom',
+      customEndpoint: 'https://custom-tts.example.com/v1/speak',
+      fetch: fakeFetch,
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+    const p = customMode.speak('Custom voice test', {
+      persona: 'default_female',
+    });
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(3);
+    });
+    audioRig.sources[2].onended?.();
+    await p;
+    expect(fetchUrls).toEqual(['https://custom-tts.example.com/v1/speak']);
+  });
+
+  it('guards against stop() and interrupt races across fetch, decodeAudioData, and active source playback', async () => {
+    const fallbackRig = createFakeFallbackVoice();
+
+    // 1. stop() during signal-ignoring fetch must NOT decode or fall back
+    let resolveFetch!: (val: {
+      ok: boolean;
+      status: number;
+      json: () => Promise<unknown>;
+      arrayBuffer: () => Promise<ArrayBuffer>;
+    }) => void;
+    const audioRig1 = createFakeAudioContext();
+    const adapter1 = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        }),
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig1.ctx,
+    });
+
+    const pFetch = adapter1.speak('Stale fetch');
+    adapter1.stop();
+    resolveFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({}),
+      arrayBuffer: async () => new ArrayBuffer(4),
+    });
+    await pFetch;
+    expect(audioRig1.sources).toHaveLength(0);
+    expect(fallbackRig.calls).toEqual([]);
+
+    // 2. stop() during pending decodeAudioData must NOT start playback or fall back
+    let resolveDecode!: (buf: unknown) => void;
+    const audioRig2 = createFakeAudioContext({
+      decodeFn: () =>
+        new Promise((resolve) => {
+          resolveDecode = resolve;
+        }),
+    });
+    const adapter2 = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        arrayBuffer: async () => new ArrayBuffer(4),
+      }),
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig2.ctx,
+    });
+
+    const pDecode = adapter2.speak('Stale decode');
+    await vi.waitFor(() => {
+      expect(resolveDecode).toBeDefined();
+    });
+    adapter2.stop();
+    resolveDecode({ duration: 1 });
+    await pDecode;
+    expect(audioRig2.getMetrics().startCount).toBe(0);
+    expect(fallbackRig.calls).toEqual([]);
+
+    // 3. Interrupting active AudioBufferSourceNode stops it immediately and plays replacement
+    const audioRig3 = createFakeAudioContext();
+    const adapter3 = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        arrayBuffer: async () => new ArrayBuffer(4),
+      }),
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig3.ctx,
+    });
+
+    const pFirst = adapter3.speak('First');
+    await vi.waitFor(() => {
+      expect(audioRig3.sources).toHaveLength(1);
+    });
+    const pSecond = adapter3.speak('Second', { interrupt: true });
+    await pFirst;
+    expect(audioRig3.getMetrics().stopCount).toBe(1);
+    await vi.waitFor(() => {
+      expect(audioRig3.sources).toHaveLength(2);
+    });
+    audioRig3.sources[1].onended?.();
+    await pSecond;
+    expect(fallbackRig.calls).toEqual([]);
   });
 });

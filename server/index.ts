@@ -1,10 +1,15 @@
 import type { AddressInfo } from 'node:net';
 import { createBoxingMateServer } from './app.js';
-import { loadServerConfig, resolveLlmStatus } from './config.js';
+import {
+  loadServerConfig,
+  resolveLlmStatus,
+  resolveTtsStatus,
+} from './config.js';
 
 const config = loadServerConfig();
 const server = createBoxingMateServer({ config });
 const llmStatus = resolveLlmStatus(config);
+const ttsStatus = resolveTtsStatus(config);
 
 server.listen(config.port, config.host, () => {
   const address = server.address();
@@ -14,7 +19,7 @@ server.listen(config.port, config.host, () => {
       : config.port;
 
   console.log(
-    `[boxing-mate] listening on http://${config.host}:${activePort} (llm=${llmStatus.provider}, configured=${llmStatus.configured})`,
+    `[boxing-mate] listening on http://${config.host}:${activePort} (llm=${llmStatus.provider}:${llmStatus.configured}, tts=${ttsStatus.provider}:${ttsStatus.configured})`,
   );
 });
 

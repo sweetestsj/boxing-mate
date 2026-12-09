@@ -402,21 +402,42 @@ describe('Boxing Mate Vertical Slice Integration', () => {
   });
 
   it('defaults summaryAdapter to POST /api/summary and renders LLM cornerman summary when backend responds', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        headline: 'Server LLM Cornerman Breakdown',
-        spokenText:
-          'Crisp shadowboxing round. Keep snapping that jab and tucking your chin on exits.',
-        strengths: ['Active jab tempo'],
-        improvements: ['Tighten right hand return'],
-        scorecard: { totalPunches: 9999, grade: 'A' },
-      }),
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/health') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            port: 5852,
+            llm: { configured: true, provider: 'gemini' },
+            tts: { configured: true, provider: 'local' },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          headline: 'Server LLM Cornerman Breakdown',
+          spokenText:
+            'Crisp shadowboxing round. Keep snapping that jab and tucking your chin on exits.',
+          strengths: ['Active jab tempo'],
+          improvements: ['Tighten right hand return'],
+          scorecard: { totalPunches: 9999, grade: 'A' },
+        }),
+      };
     });
     vi.stubGlobal('fetch', fetchMock);
 
     render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByLabelText('Server status')).toHaveTextContent(
+      'Server: LLM gemini · TTS local',
+    );
+
     fireEvent.click(screen.getByRole('tab', { name: 'Demo' }));
     fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
 
@@ -429,8 +450,10 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/summary');
+    const summaryCalls = fetchMock.mock.calls.filter(
+      (call) => call[0] === '/api/summary',
+    );
+    expect(summaryCalls).toHaveLength(1);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     expect(
       screen.getByText('Server LLM Cornerman Breakdown'),
@@ -455,15 +478,20 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       }),
     );
 
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        headline: 'Canonical Summary Endpoint Used',
-        spokenText: 'Round finished cleanly.',
-        strengths: ['Consistent jab'],
-        improvements: ['Tighten guard'],
-      }),
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/health') {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          headline: 'Canonical Summary Endpoint Used',
+          spokenText: 'Round finished cleanly.',
+          strengths: ['Consistent jab'],
+          improvements: ['Tighten guard'],
+        }),
+      };
     });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -479,11 +507,127 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/summary');
-    expect(fetchMock.mock.calls[0][0]).not.toBe(
-      'https://tts.example.com/speak',
+    const postCalls = fetchMock.mock.calls.filter(
+      (call) => call[0] !== '/api/health',
     );
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0][0]).toBe('/api/summary');
+    expect(postCalls[0][0]).not.toBe('https://tts.example.com/speak');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('renders offline server status fallback, persists Voice Backend & Custom Endpoint settings, and unlocks + speaks on Test Voice', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new Error('Offline'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    let unlocked = 0;
+    const spokenCalls: Array<{ text: string; persona?: string }> = [];
+    const customAdapter: VoiceAdapter = {
+      id: 'injected-voice',
+      isSupported: () => true,
+      unlock() {
+        unlocked += 1;
+      },
+      async speak(text, opts) {
+        spokenCalls.push({ text, persona: opts?.persona });
+      },
+      stop() {},
+    };
+
+    render(<App voiceAdapter={customAdapter} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.getByLabelText('Server status')).toHaveTextContent(
+      'Offline: Deterministic + Web Speech',
+    );
+
+    const backendSelect = screen.getByLabelText('Voice Backend');
+    expect(backendSelect).toHaveValue('auto');
+
+    fireEvent.change(backendSelect, { target: { value: 'custom' } });
+    expect(backendSelect).toHaveValue('custom');
+
+    const endpointInput = screen.getByLabelText('Custom TTS Endpoint');
+    fireEvent.change(endpointInput, {
+      target: { value: 'javascript:alert(1)' },
+    });
+    expect(
+      screen.getByText('Use https://, http://, or a relative /api/tts path.'),
+    ).toBeInTheDocument();
+
+    fireEvent.change(endpointInput, {
+      target: { value: 'https://voice.example.com/tts' },
+    });
+    expect(
+      JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) ?? '{}'),
+    ).toMatchObject({
+      voiceBackend: 'custom',
+      customVoiceEndpoint: 'https://voice.example.com/tts',
+    });
+
+    fireEvent.change(screen.getByLabelText('Voice Coach'), {
+      target: { value: 'old_school_cornerman' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
+
+    expect(unlocked).toBe(1);
+    expect(spokenCalls).toHaveLength(1);
+    expect(spokenCalls[0].persona).toBe('old_school_cornerman');
+    expect(spokenCalls[0].text.toLowerCase()).toContain('cooking');
+  });
+
+  it('routes Auto + Custom Voice persona to Custom TTS Endpoint and hides endpoint input in Browser Only mode', async () => {
+    const ttsCalls: string[] = [];
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/health') {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      ttsCalls.push(input);
+      // Reject so HybridVoiceAdapter cleanly falls back without needing Web Audio decodeAudioData in jsdom
+      return { ok: false, status: 503, json: async () => ({}) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    // Default Auto + Default Male hides Custom TTS Endpoint
+    expect(screen.getByLabelText('Voice Backend')).toHaveValue('auto');
+    expect(
+      screen.queryByLabelText('Custom TTS Endpoint'),
+    ).not.toBeInTheDocument();
+
+    // Selecting Custom Voice while in Auto reveals Custom TTS Endpoint and routes Test Voice there
+    fireEvent.change(screen.getByLabelText('Voice Coach'), {
+      target: { value: 'custom' },
+    });
+    const endpointInput = screen.getByLabelText('Custom TTS Endpoint');
+    fireEvent.change(endpointInput, {
+      target: { value: 'https://my-tts.example.com/speak' },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
+
+    // Switching Voice Backend to Browser Only hides Custom TTS Endpoint even with Custom Voice selected and skips HTTP
+    fireEvent.change(screen.getByLabelText('Voice Backend'), {
+      target: { value: 'browser' },
+    });
+    expect(
+      screen.queryByLabelText('Custom TTS Endpoint'),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
   });
 });

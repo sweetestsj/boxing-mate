@@ -19,17 +19,18 @@
 
 1. **Core Pure Unit Tests (`src/core/__tests__/`)**
    - `types.test.ts`: landmark index constants, frozen domain enums/ranks.
-   - `settings.test.ts`: defaults, v0 migration, corrupt inputs, prototype pollution, Proxy traps, URL sanitization, storage round-trips.
+   - `settings.test.ts`: defaults, v0 migration, backwards-compatible `voiceBackend` migration/validation, corrupt inputs, prototype pollution, Proxy traps, URL sanitization, storage round-trips.
    - `roundTimer.test.ts`: 1/2/3-min round lifecycle, countdown ticks, 30s/10s warnings, pause/resume, `endEarly` across phases, huge jumps, backwards/NaN timestamps, non-mutating snapshots.
    - `analyzer.test.ts`: guard drop debouncing, punch detection & retraction hysteresis, lateral & forward `z` punches, pause/frame-gap resilience, active-time early/late pace & drop-off %, 5+s lulls, scale-invariant head movement variance, positive cues, invalid frame & subnormal resilience.
    - `cueScheduler.test.ts`: category/priority ranking, global (5500ms) & per-issue (12000ms) cooldowns, critical pacing global-cooldown bypass, backwards/NaN timestamps, reset.
    - `voice.test.ts`: all 5 persona presets, persona cue phrasing & fallback, `NoopVoiceAdapter`, `HttpTtsVoiceAdapter` (endpoint validation, payload, timeouts, `stop()` race & concurrent tracking).
-   - `summary.test.ts`: `DeterministicSummaryAdapter` (40–65 word spoken script across personas, scorecard metrics, zero-punch/short rounds), `HttpLlmSummaryAdapter` (payload validation, control-char rejection, empty override fallback, deterministic fallback on offline/HTTP error/timeout/invalid JSON).
+   - `summary.test.ts`: `DeterministicSummaryAdapter` (40–65 word spoken script across personas, scorecard metrics, zero-punch/short rounds, `1e308` clamping), `HttpLlmSummaryAdapter` (payload validation, control-char rejection, empty override fallback, deterministic fallback on offline/HTTP error/timeout/invalid JSON).
    - Must pass under BOTH default Vitest (`jsdom`) and `--environment node` (no DOM globals or real wall-clock timers).
 
 2. **Browser Runtime Unit Tests (`src/runtime/__tests__/runtime.test.ts`)**
    - `WebAudioBell`: synchronous gesture unlock, countdown/start/clapper/end tone synthesis, `dispose()`, safe no-op fallback when `AudioContext` is absent.
    - `WebSpeechVoiceAdapter`: synchronous gesture unlock, persona pitch/rate/voice selection, `stop()` promise settling, safe no-op fallback when `speechSynthesis` is absent.
+   - `HybridVoiceAdapter`: synchronous dual unlock, `/api/tts` Web Audio `decodeAudioData` playback in `'auto'` mode, fallback to `WebSpeechVoiceAdapter` on `503`/network/decode errors, `'auto'` + `'custom'` persona routing to `customVoiceEndpoint`, `'browser'` bypass even with `'custom'` persona & endpoint, `'custom'` routing, generation-guarded `stop()`/`interrupt` cancellation across `fetch`/`decodeAudioData`/active sources, and `dispose()`.
    - `WakeLockManager`: acquisition, `visibilitychange` re-acquisition, full sentinel/document listener cleanup on `release()`/`dispose()`.
    - `RoundRecorder`: MIME selection fallback, chunk collection, `Blob` ObjectURL creation, guaranteed revocation on `dispose()`.
    - `DemoPoseGenerator`: deterministic 33-landmark choreography driving punches, guard drop, and lull through the real `BoxingAnalyzer`.
@@ -37,14 +38,15 @@
 
 3. **Node HTTP Server Tests (`server/__tests__/server.test.ts`)**
    - Executed in pure Node (`// @vitest-environment node`) with a real `http.Server` bound to ephemeral port `0` and temporary `distDir` fixtures.
-   - `.env` parsing & `ServerConfig`: BOM/tab-`export` handling, comment/blank-line skipping, quote stripping, prototype-pollution protection, non-overwrite of existing `process.env`, `PORT=0` fallback, `LLM_TIMEOUT_MS` clamping, `BOXING_MATE_API_DEV=1` port `5853` vs canonical `5852`.
-   - `GET /api/health`: verifies readiness payload without leaking configured API keys (including whitespace/control-char key rejection), plus `405` on unsupported methods and `404` on unknown `/api/*` routes.
+   - `.env` parsing & `ServerConfig`: BOM/tab-`export` handling, comment/blank-line skipping, quote stripping, prototype-pollution protection, non-overwrite of existing `process.env`, `PORT=0` fallback, `LLM_TIMEOUT_MS`/`TTS_TIMEOUT_MS` clamping, `TTS_PROVIDER` precedence (`local` > `elevenlabs` > `openai` > `none`), `LOCAL_TTS_URL` credential rejection, ElevenLabs voice ID traversal protection, `BOXING_MATE_API_DEV=1` port `5853` vs canonical `5852`.
+   - `GET /api/health`: verifies LLM & TTS readiness payload without leaking configured API keys or `LOCAL_TTS_URL` credentials/host details, plus `405` on unsupported methods and `404` on unknown `/api/*` routes.
    - `POST /api/summary`: mocked Gemini Flash (`x-goog-api-key` header, never query string), mocked OpenAI (`Authorization: Bearer ...`), authoritative scorecard preservation, unconfigured fallback, `AbortController` timeout fallback, upstream non-2xx fallback, ASCII control-char and over-length rejection fallback, `413` oversized body (> 64KB, including 1.5MB chunked `ReadableStream`/`http.request`), `400` invalid JSON/schema/out-of-range metrics/invalid event array items, `405` unsupported methods.
+   - `POST /api/tts`: ElevenLabs (`xi-api-key` + per-persona voice ID), OpenAI TTS (`gpt-4o-mini-tts` + persona voice), Local Mac mini TTS (`{ model, input, voice, persona, response_format }`), `503` unconfigured, `400` invalid JSON/empty/control chars/`> 1200` chars/invalid persona, `413` oversized (> 16KB chunked), `405` unsupported methods, `504` timeout with `AbortController`, `502` malformed/CRLF-tainted/multi-type `Content-Type` (`audio/mpeg\r\nSet-Cookie: x=1`, `audio/`, `audio/mpeg, text/html`, `audio/svg+xml`) / upstream error / `> 5MB` audio cap.
    - Static serving & security: MIME types (`.html`, `.js`, `.css`, `.svg`, `.webmanifest`, `.wasm`), `HEAD` handling, SPA fallback to `index.html`, `404` for missing asset extensions, protocol-relative `//` & non-origin `400` rejection, raw HTTP `../` and `%2e%2e` / `%2e%2e%2f` traversal blocking, NUL-byte `400` rejection, and `realpath` symlink escape `403` blocking.
 
 4. **Vertical Slice UI & Integration Tests (`src/__tests__/App.test.tsx`, `src/__tests__/App.integration.test.tsx`)**
    - Executed in Vitest with `jsdom`, `@testing-library/react`, and `@testing-library/jest-dom`.
-   - `App.integration.test.tsx` exercises the complete Demo Mode round lifecycle (`Start Round` -> synchronous audio/speech unlock -> 3s `HANDS UP` countdown -> active punches & live cues -> `Pause`/`Resume` -> `End Round` -> `SummaryModal` scorecard & spoken breakdown -> `Next Round` reset), default `/api/summary` submission (even when `customVoiceEndpoint` is set for TTS), countdown cancellation, and Replay Mode video `ObjectURL` cleanup—using the REAL `RoundTimer`, `BoxingAnalyzer`, `CueScheduler`, `DeterministicSummaryAdapter`, `HttpLlmSummaryAdapter`, and `DemoPoseGenerator` without mocking `src/core/`.
+   - `App.integration.test.tsx` exercises the complete Demo Mode round lifecycle (`Start Round` -> synchronous audio/speech unlock -> 3s `HANDS UP` countdown -> active punches & live cues -> `Pause`/`Resume` -> `End Round` -> `SummaryModal` scorecard & spoken breakdown -> `Next Round` reset), `/api/health` status banner & offline fallback, Voice Backend selector + `Auto`/`Custom Voice` endpoint routing + `Browser Only` endpoint hiding/skip + `Test Voice` button, default `/api/summary` submission (even when `customVoiceEndpoint` is set for TTS), countdown cancellation, and Replay Mode video `ObjectURL` cleanup—using the REAL `RoundTimer`, `BoxingAnalyzer`, `CueScheduler`, `DeterministicSummaryAdapter`, `HttpLlmSummaryAdapter`, and `DemoPoseGenerator` without mocking `src/core/`.
 
 ## Mac mini + Tailscale Verification
 

@@ -38,6 +38,7 @@ describe('DEFAULT_SETTINGS', () => {
       version: 1,
       roundDurationSeconds: 180,
       voicePersona: 'default_male',
+      voiceBackend: 'auto',
       customVoiceEndpoint: '',
       showPoseOverlay: true,
       recordRound: false,
@@ -72,11 +73,12 @@ describe('migrateSettings', () => {
     }
   });
 
-  it('preserves valid v1 settings across all supported durations and personas', () => {
+  it('preserves valid v1 settings across all supported durations, personas, and voiceBackends', () => {
     const input: UserSettings = {
       version: 1,
       roundDurationSeconds: 120,
       voicePersona: 'old_school_cornerman',
+      voiceBackend: 'custom',
       customVoiceEndpoint: '  https://voice.example.com/tts  ',
       showPoseOverlay: false,
       recordRound: true,
@@ -88,12 +90,34 @@ describe('migrateSettings', () => {
       version: 1,
       roundDurationSeconds: 120,
       voicePersona: 'old_school_cornerman',
+      voiceBackend: 'custom',
       customVoiceEndpoint: 'https://voice.example.com/tts',
       showPoseOverlay: false,
       recordRound: true,
       demoMode: true,
       voiceEnabled: false,
     });
+
+    // Backwards-compatible v1 stored settings without voiceBackend default cleanly to 'auto'
+    expect(
+      migrateSettings({
+        version: 1,
+        roundDurationSeconds: 60,
+        voicePersona: 'calm_technician',
+        customVoiceEndpoint: '',
+        showPoseOverlay: true,
+        recordRound: false,
+        demoMode: true,
+        voiceEnabled: true,
+      }).voiceBackend,
+    ).toBe('auto');
+
+    // Invalid voiceBackend values fall back cleanly to 'auto'
+    for (const badBackend of ['elevenlabs', 'AUTO', '', 123, null, {}]) {
+      expect(migrateSettings({ voiceBackend: badBackend }).voiceBackend).toBe(
+        'auto',
+      );
+    }
   });
 
   it('migrates legacy v0 shapes (durationMinutes and persona) without throwing', () => {
@@ -374,6 +398,7 @@ describe('loadSettings & saveSettings', () => {
       version: 1,
       roundDurationSeconds: 60,
       voicePersona: 'old_school_cornerman',
+      voiceBackend: 'browser',
       customVoiceEndpoint: 'https://tts.example.com/v1',
       showPoseOverlay: false,
       recordRound: true,
