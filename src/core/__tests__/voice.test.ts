@@ -177,9 +177,92 @@ describe('HttpTtsVoiceAdapter', () => {
     // Explicit stop() aborts active request
     abortedOnStop = false;
     const stopPending = timeoutAdapter.speak('Stay sharp');
-    const stopAssertion = expect(stopPending).rejects.toThrow('Aborted');
+    const stopAssertion = expect(stopPending).rejects.toThrow(/aborted/i);
     timeoutAdapter.stop();
     await stopAssertion;
     expect(abortedOnStop).toBe(true);
+  });
+
+  it('prevents onAudioPayload when stop() is called even if fetch ignores AbortSignal, and aborts concurrent non-interrupting calls', async () => {
+    vi.useFakeTimers();
+
+    const audioPlayed: number[] = [];
+    let callIdx = 0;
+
+    // Fake fetch that completely ignores AbortSignal
+    const signalIgnoringFetch: FetchLike = () =>
+      new Promise((resolve) => {
+        const myId = ++callIdx;
+        setTimeout(() => {
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({}),
+            arrayBuffer: async () => new ArrayBuffer(myId),
+          });
+        }, 30);
+      });
+
+    const adapter = new HttpTtsVoiceAdapter({
+      endpoint: 'https://tts.example.com/speak',
+      fetch: signalIgnoringFetch,
+      onAudioPayload: (buf) => {
+        audioPlayed.push(buf.byteLength);
+      },
+    });
+
+    // Repro A: stop() called while fetch/arrayBuffer ignores signal
+    const p1 = adapter.speak('first');
+    const p1Assert = expect(p1).rejects.toThrow('aborted');
+    await vi.advanceTimersByTimeAsync(10);
+    adapter.stop();
+    await p1Assert;
+    await vi.advanceTimersByTimeAsync(50);
+    expect(audioPlayed).toEqual([]);
+
+    // Repro B: concurrent speak(..., { interrupt: false }) tracked and aborted together
+    const c1 = adapter.speak('one', { interrupt: false });
+    const c2 = adapter.speak('two', { interrupt: false });
+    const c1Assert = expect(c1).rejects.toThrow('aborted');
+    const c2Assert = expect(c2).rejects.toThrow('aborted');
+    await vi.advanceTimersByTimeAsync(10);
+    adapter.stop();
+    await Promise.all([c1Assert, c2Assert]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(audioPlayed).toEqual([]);
+  });
+
+  it('falls back to configured endpoint when customEndpoint is empty/whitespace and guards prototype-key persona lookups', async () => {
+    const calledUrls: string[] = [];
+    const adapter = new HttpTtsVoiceAdapter({
+      endpoint: 'https://tts.example.com/default',
+      fetch: async (url) => {
+        calledUrls.push(url);
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    await adapter.speak('Hands up', { customEndpoint: '' });
+    await adapter.speak('Hands up', { customEndpoint: '   ' });
+    expect(calledUrls).toEqual([
+      'https://tts.example.com/default',
+      'https://tts.example.com/default',
+    ]);
+
+    await expect(
+      adapter.speak('Hands up', { customEndpoint: 'javascript:alert(1)' }),
+    ).rejects.toThrow('missing or invalid');
+
+    const cue: CoachingCue = {
+      id: 'c-proto',
+      category: 'guard',
+      priority: 'high',
+      text: 'Fallback cue text',
+      timestampMs: 0,
+      issueKey: 'toString',
+    };
+    expect(formatCueForPersona(cue, 'constructor' as never)).toBe(
+      'Fallback cue text',
+    );
   });
 });

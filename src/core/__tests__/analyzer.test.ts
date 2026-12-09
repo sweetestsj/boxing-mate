@@ -150,7 +150,13 @@ describe('BoxingAnalyzer', () => {
 
   it('computes early vs late half PPM and pace drop-off % accurately', () => {
     const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
-    analyzer.processFrame(makeGuardFrame(0));
+    const feedGuardRange = (startMs: number, endMs: number, stepMs = 1000) => {
+      for (let t = startMs; t <= endMs; t += stepMs) {
+        analyzer.processFrame(makeGuardFrame(t));
+      }
+    };
+
+    feedGuardRange(0, 800);
 
     // 4 punches in first half (0..30s)
     for (let i = 0; i < 4; i += 1) {
@@ -158,17 +164,122 @@ describe('BoxingAnalyzer', () => {
       analyzer.processFrame(makeGuardFrame(base - 100));
       analyzer.processFrame(extendLeftJab(base));
       analyzer.processFrame(makeGuardFrame(base + 200));
+      analyzer.processFrame(makeGuardFrame(base + 1100));
     }
+
+    feedGuardRange(8000, 39_000);
 
     // 1 punch in second half (30..60s)
     analyzer.processFrame(makeGuardFrame(39_900));
     analyzer.processFrame(extendRightCross(40_000));
     analyzer.processFrame(makeGuardFrame(40_200));
+    feedGuardRange(41_000, 60_000);
 
     const telemetry = analyzer.getTelemetry(60_000);
     expect(telemetry.earlyHalfPpm).toBe(8); // 4 punches in 0.5 min
     expect(telemetry.lateHalfPpm).toBe(2); // 1 punch in 0.5 min
     expect(telemetry.paceDropOffPercent).toBe(75);
+  });
+
+  it('prevents phantom guard drops, false lulls, and skewed pace across pauses and large frame gaps', () => {
+    // Repro 1: brief 50ms low wrist dip before a 20s pause must NOT trigger phantom guard drop or lull
+    const analyzer = new BoxingAnalyzer({
+      roundDurationSeconds: 60,
+      guardDropDebounceMs: 450,
+      lullThresholdMs: 5000,
+    });
+    for (let t = 0; t <= 4900; t += 500) {
+      analyzer.processFrame(makeGuardFrame(t));
+    }
+    analyzer.processFrame(
+      makeGuardFrame(4950, {
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.62, y: 0.58, z: 0, visibility: 1 },
+      }),
+    );
+
+    // 20s pause/gap -> resume with hands high
+    const resumeCues = analyzer.processFrame(makeGuardFrame(25_000));
+    expect(resumeCues).toEqual([]);
+    const tAfterGap = analyzer.getTelemetry();
+    expect(tAfterGap.guardDropCount).toBe(0);
+    expect(tAfterGap.guardDisciplinePercent).toBe(100);
+    expect(tAfterGap.lullCount).toBe(0);
+    expect(tAfterGap.elapsedSeconds).toBe(4.95);
+
+    // Explicit notifyPause() prevents bridging transient drops even across short 1s gaps
+    analyzer.processFrame(
+      makeGuardFrame(25_200, {
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.62, y: 0.58, z: 0, visibility: 1 },
+      }),
+    );
+    analyzer.notifyPause();
+    const afterNotifyPause = analyzer.processFrame(
+      makeGuardFrame(26_000, {
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.62, y: 0.58, z: 0, visibility: 1 },
+      }),
+    );
+    expect(afterNotifyPause.some((c) => c.category === 'guard')).toBe(false);
+
+    // Repro 2: 60s active round with 40s wall-clock pause splits early/late pace by active time
+    const paceAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    paceAnalyzer.processFrame(makeGuardFrame(0));
+    paceAnalyzer.processFrame(makeGuardFrame(900));
+    paceAnalyzer.processFrame(extendLeftJab(1000));
+    paceAnalyzer.processFrame(makeGuardFrame(1200));
+    for (let t = 2000; t <= 5000; t += 1000) {
+      paceAnalyzer.processFrame(makeGuardFrame(t));
+    }
+
+    // 40s pause (t=5000 -> t=45_000); active elapsed stays 5000ms
+    paceAnalyzer.processFrame(makeGuardFrame(45_000));
+    // Throw 8 punches over active seconds 5..25s (t=45_000..65_000)
+    for (let i = 0; i < 8; i += 1) {
+      const punchAt = 46_000 + i * 2000;
+      paceAnalyzer.processFrame(makeGuardFrame(punchAt - 100));
+      paceAnalyzer.processFrame(extendLeftJab(punchAt));
+      paceAnalyzer.processFrame(makeGuardFrame(punchAt + 200));
+      paceAnalyzer.processFrame(makeGuardFrame(punchAt + 1100));
+    }
+    for (let t = 62_000; t <= 65_000; t += 1000) {
+      paceAnalyzer.processFrame(makeGuardFrame(t));
+    }
+    // Throw 2 punches in active seconds 25..60s (t=65_000..100_000)
+    for (let t = 66_000; t <= 79_000; t += 1000) {
+      paceAnalyzer.processFrame(makeGuardFrame(t));
+    }
+    paceAnalyzer.processFrame(makeGuardFrame(79_900));
+    paceAnalyzer.processFrame(extendRightCross(80_000));
+    paceAnalyzer.processFrame(makeGuardFrame(80_200));
+    for (let t = 81_000; t <= 89_000; t += 1000) {
+      paceAnalyzer.processFrame(makeGuardFrame(t));
+    }
+    paceAnalyzer.processFrame(makeGuardFrame(89_900));
+    paceAnalyzer.processFrame(extendRightCross(90_000));
+    paceAnalyzer.processFrame(makeGuardFrame(90_200));
+    for (let t = 91_000; t <= 100_000; t += 1000) {
+      paceAnalyzer.processFrame(makeGuardFrame(t));
+    }
+
+    const paceTelemetry = paceAnalyzer.getTelemetry(60_000);
+    expect(paceTelemetry.earlyHalfPpm).toBe(18); // 9 punches in active 0..30s
+    expect(paceTelemetry.lateHalfPpm).toBe(4); // 2 punches in active 30..60s
+    expect(paceTelemetry.paceDropOffPercent).toBe(77.8);
+  });
+
+  it('guards against subnormal and near-zero elapsedActiveMs without NaN or Infinity', () => {
+    const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    analyzer.processFrame(makeGuardFrame(0));
+    analyzer.processFrame(extendLeftJab(100));
+
+    const telemetry = analyzer.getTelemetry(1e-320);
+    expect(telemetry.elapsedSeconds).toBe(0);
+    expect(telemetry.punchesPerMinute).toBe(0);
+    expect(telemetry.earlyHalfPpm).toBe(0);
+    expect(telemetry.lateHalfPpm).toBe(0);
+    expect(telemetry.paceDropOffPercent).toBe(0);
+    expect(Number.isFinite(telemetry.punchesPerMinute)).toBe(true);
+    expect(Number.isFinite(telemetry.earlyHalfPpm)).toBe(true);
+    expect(Number.isFinite(telemetry.lateHalfPpm)).toBe(true);
   });
 
   it('debounces sustained non-punching guard drops (~450ms) and ignores transient dips or punching arms', () => {
@@ -219,7 +330,9 @@ describe('BoxingAnalyzer', () => {
 
   it('detects 5+ second inactivity lulls and resets on punch activity', () => {
     const analyzer = new BoxingAnalyzer({ lullThresholdMs: 5000 });
-    analyzer.processFrame(makeGuardFrame(0));
+    for (let t = 0; t <= 4000; t += 1000) {
+      analyzer.processFrame(makeGuardFrame(t));
+    }
     expect(analyzer.processFrame(makeGuardFrame(4900)).some((c) => c.category === 'lull')).toBe(
       false,
     );
@@ -230,14 +343,17 @@ describe('BoxingAnalyzer', () => {
     );
 
     // Staying idle during same lull still counts 1 lull episode
+    analyzer.processFrame(makeGuardFrame(6100));
     analyzer.processFrame(makeGuardFrame(7000));
     expect(analyzer.getTelemetry(7000).lullCount).toBe(1);
     expect(analyzer.getTelemetry(7000).longestLullSeconds).toBe(7);
 
-    // Punch breaks lull; a subsequent 5s pause triggers a 2nd lull
+    // Punch breaks lull; a subsequent 5s active idle period triggers a 2nd lull
     analyzer.processFrame(extendLeftJab(7100));
     analyzer.processFrame(makeGuardFrame(7300));
-    analyzer.processFrame(makeGuardFrame(12_500));
+    for (let t = 8300; t <= 12_500; t += 1000) {
+      analyzer.processFrame(makeGuardFrame(t));
+    }
     expect(analyzer.getTelemetry(12_500).lullCount).toBe(2);
   });
 

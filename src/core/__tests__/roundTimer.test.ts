@@ -175,6 +175,39 @@ describe('RoundTimer', () => {
       remainingSeconds: 60,
     });
 
+    // From active crossing warning_30s / warning_10s threshold -> emits ONLY round_end (no stale warnings)
+    const activeCrossingWarning = new RoundTimer({
+      durationSeconds: 60,
+      countdownMs: 0,
+    });
+    activeCrossingWarning.start(0);
+    activeCrossingWarning.tick(10_000);
+    expect(activeCrossingWarning.endEarly(35_000)).toEqual([
+      {
+        type: 'round_end',
+        durationSeconds: 60,
+        elapsedActiveMs: 35_000,
+        endedEarly: true,
+        timestampMs: 35_000,
+      },
+    ]);
+
+    const activeCrossing10s = new RoundTimer({
+      durationSeconds: 60,
+      countdownMs: 0,
+    });
+    activeCrossing10s.start(0);
+    activeCrossing10s.tick(10_000);
+    expect(activeCrossing10s.endEarly(55_000)).toEqual([
+      {
+        type: 'round_end',
+        durationSeconds: 60,
+        elapsedActiveMs: 55_000,
+        endedEarly: true,
+        timestampMs: 55_000,
+      },
+    ]);
+
     // From idle -> no-op
     expect(countdownTimer.endEarly(2000)).toEqual([]);
   });

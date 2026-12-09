@@ -316,19 +316,29 @@ export class RoundTimer {
     }
 
     if (this.phase === 'active') {
-      const events = this.tick(safeNow);
-      if (events.some((event) => event.type === 'round_end')) {
-        return events;
+      const deltaMs =
+        this.lastTimestampMs === null
+          ? 0
+          : Math.max(0, safeNow - this.lastTimestampMs);
+      this.lastTimestampMs = safeNow;
+      if (deltaMs > 0) {
+        this.elapsedActiveMs = Math.min(
+          this.durationMs,
+          this.elapsedActiveMs + deltaMs,
+        );
       }
       this.phase = 'ended';
-      events.push({
-        type: 'round_end',
-        durationSeconds: this.durationSeconds,
-        elapsedActiveMs: this.elapsedActiveMs,
-        endedEarly: this.elapsedActiveMs < this.durationMs,
-        timestampMs: safeNow,
-      });
-      return events;
+      this.warning30sEmitted = true;
+      this.warning10sEmitted = true;
+      return [
+        {
+          type: 'round_end',
+          durationSeconds: this.durationSeconds,
+          elapsedActiveMs: this.elapsedActiveMs,
+          endedEarly: this.elapsedActiveMs < this.durationMs,
+          timestampMs: safeNow,
+        },
+      ];
     }
 
     // phase === 'paused'

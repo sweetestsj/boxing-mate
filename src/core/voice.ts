@@ -128,9 +128,16 @@ export function formatCueForPersona(
   cue: CoachingCue,
   persona: VoicePersonaId,
 ): string {
-  const templates =
-    PERSONA_TEMPLATES[persona] ?? PERSONA_TEMPLATES.default_male;
-  if (cue.issueKey && templates[cue.issueKey]) {
+  const templates = Object.prototype.hasOwnProperty.call(
+    PERSONA_TEMPLATES,
+    persona,
+  )
+    ? PERSONA_TEMPLATES[persona]
+    : PERSONA_TEMPLATES.default_male;
+  if (
+    cue.issueKey &&
+    Object.prototype.hasOwnProperty.call(templates, cue.issueKey)
+  ) {
     return templates[cue.issueKey];
   }
   return cue.text;
@@ -187,7 +194,8 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
     contentType: string,
   ) => Promise<void> | void;
 
-  private activeAbortController: AbortController | null = null;
+  private activeControllers = new Set<AbortController>();
+  private stopGeneration = 0;
 
   constructor(options?: HttpTtsVoiceAdapterOptions) {
     this.endpoint = sanitizeCustomVoiceEndpoint(options?.endpoint ?? '');
@@ -220,10 +228,12 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
       return;
     }
 
-    const targetEndpoint =
-      options?.customEndpoint !== undefined
-        ? sanitizeCustomVoiceEndpoint(options.customEndpoint)
-        : this.endpoint;
+    const hasOverride =
+      typeof options?.customEndpoint === 'string' &&
+      options.customEndpoint.trim() !== '';
+    const targetEndpoint = hasOverride
+      ? sanitizeCustomVoiceEndpoint(options?.customEndpoint)
+      : this.endpoint;
 
     if (!this.fetchFn) {
       throw new Error('HTTP TTS fetch implementation is not available.');
@@ -236,19 +246,36 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
       this.stop();
     }
 
+    const myGeneration = this.stopGeneration;
     const personaId = options?.persona ?? 'custom';
-    const preset = VOICE_PERSONAS[personaId] ?? VOICE_PERSONAS.custom;
+    const preset = Object.prototype.hasOwnProperty.call(
+      VOICE_PERSONAS,
+      personaId,
+    )
+      ? VOICE_PERSONAS[personaId]
+      : VOICE_PERSONAS.custom;
 
     const controller =
       typeof AbortController !== 'undefined' ? new AbortController() : null;
-    this.activeAbortController = controller;
+    if (controller) {
+      this.activeControllers.add(controller);
+    }
 
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    let onAbort: (() => void) | undefined;
+
+    const cancellationPromise = new Promise<never>((_resolve, reject) => {
       timeoutHandle = setTimeout(() => {
-        controller?.abort();
         reject(new Error(`HTTP TTS request timed out after ${this.timeoutMs}ms`));
+        controller?.abort();
       }, this.timeoutMs);
+
+      if (controller) {
+        onAbort = () => {
+          reject(new Error('HTTP TTS request aborted'));
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      }
     });
 
     try {
@@ -272,8 +299,12 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
           }),
           signal: controller?.signal,
         }),
-        timeoutPromise,
+        cancellationPromise,
       ]);
+
+      if (controller?.signal.aborted || myGeneration !== this.stopGeneration) {
+        throw new Error('HTTP TTS request aborted');
+      }
 
       if (!response.ok) {
         throw new Error(`HTTP TTS request failed with status ${response.status}`);
@@ -282,24 +313,32 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
       if (this.onAudioPayload && typeof response.arrayBuffer === 'function') {
         const audio = await Promise.race([
           response.arrayBuffer(),
-          timeoutPromise,
+          cancellationPromise,
         ]);
+        if (controller?.signal.aborted || myGeneration !== this.stopGeneration) {
+          throw new Error('HTTP TTS request aborted');
+        }
         await this.onAudioPayload(audio, 'audio/mpeg');
       }
     } finally {
       if (timeoutHandle !== undefined) {
         clearTimeout(timeoutHandle);
       }
-      if (this.activeAbortController === controller) {
-        this.activeAbortController = null;
+      if (controller) {
+        if (onAbort) {
+          controller.signal.removeEventListener('abort', onAbort);
+        }
+        this.activeControllers.delete(controller);
       }
     }
   }
 
   stop(): void {
-    if (this.activeAbortController) {
-      this.activeAbortController.abort();
-      this.activeAbortController = null;
+    this.stopGeneration += 1;
+    const controllers = Array.from(this.activeControllers);
+    this.activeControllers.clear();
+    for (const controller of controllers) {
+      controller.abort();
     }
   }
 }

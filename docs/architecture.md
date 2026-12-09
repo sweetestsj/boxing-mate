@@ -67,12 +67,12 @@ Round Ended (timer 0:00 or early End Round)
 - Safely clamps or ignores `NaN`/`Infinity`/negative/non-monotonic timestamps, invalid state transitions, and large tab-background time jumps.
 
 ### `src/core/analyzer.ts`
-- `BoxingAnalyzer`: processes timestamped `PoseFrame`s while gracefully ignoring invalid, low-visibility, `NaN`, zero-shoulder-width, or out-of-order frames.
+- `BoxingAnalyzer`: processes timestamped `PoseFrame`s while gracefully ignoring invalid, low-visibility, `NaN`, zero-shoulder-width, or out-of-order frames. Tracks active elapsed time independently of wall-clock pauses and frame discontinuities (`dt > maxFrameGapMs` or explicit `notifyPause()`).
 - **Guard discipline**: tracks non-punching wrist drops below chin/shoulder threshold over a sustained debounce window (~450ms), recording `GuardDropEvent`s and computing `guardDisciplinePercent` (0–100).
-- **Punch detection & pace**: combines shoulder-normalized 3D reach ratio, 3D elbow angle, wrist speed, refractory debouncing, and retraction hysteresis (preventing held extensions from double-counting), computing early vs. late half PPM and `paceDropOffPercent`.
-- **Lull detection**: detects 5+ second gaps without a punch (`lullCount`, `longestLullSeconds`) and emits `'lull'` cues.
+- **Punch detection & pace**: combines shoulder-normalized 3D reach ratio, 3D elbow angle, wrist speed, refractory debouncing, and retraction hysteresis (preventing held extensions from double-counting), computing early vs. late half PPM and `paceDropOffPercent` over active elapsed time.
+- **Lull detection**: detects 5+ second gaps in active boxing time without a punch (`lullCount`, `longestLullSeconds`) and emits `'lull'` cues.
 - **Head movement**: computes rolling window variance of nose position normalized by shoulder width, classifying `'low' | 'moderate' | 'high'` and flagging static head on the center line.
-- **Telemetry**: `getTelemetry(elapsedActiveMs?)` returns a clean JSON-serializable snapshot; `reset()` clears all internal state.
+- **Telemetry**: `getTelemetry(elapsedActiveMs?)` returns a clean JSON-serializable snapshot (safe even on subnormal inputs); `reset()` clears all internal state.
 
 ### `src/core/cueScheduler.ts`
 - `CueScheduler`: enforces global cooldown (default `5500ms`) and per-issue cooldown (default `12000ms`), ranking candidates by category (`pacing` > `guard` > `lull` > `head_movement` > `positive`) and priority (`CUE_PRIORITY_RANK`).

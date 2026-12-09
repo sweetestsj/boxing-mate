@@ -246,5 +246,113 @@ describe('HttpLlmSummaryAdapter', () => {
     await vi.advanceTimersByTimeAsync(1000);
     const fallback5 = await promise;
     expect(fallback5.source).toBe('deterministic');
+
+    // 6. Control characters in LLM payload are rejected and fall back cleanly
+    const controlCharsPayload = new HttpLlmSummaryAdapter({
+      endpoint: 'https://llm.example.com/summary',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          headline: 'Good round\u0000\x1b[31m',
+          spokenText: 'Stay sharp\r\n\u0000',
+          strengths: ['Good pace'],
+          improvements: ['Keep guard high'],
+        }),
+      }),
+    });
+    const fallback6 = await controlCharsPayload.generateSummary({
+      telemetry,
+      persona: 'default_male',
+    });
+    expect(fallback6.source).toBe('deterministic');
+
+    const controlCharsInArray = new HttpLlmSummaryAdapter({
+      endpoint: 'https://llm.example.com/summary',
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          headline: 'Good round',
+          spokenText: 'Stay sharp next round.',
+          strengths: ['Good\x1b[0m pace'],
+          improvements: ['Keep guard high'],
+        }),
+      }),
+    });
+    const fallback7 = await controlCharsInArray.generateSummary({
+      telemetry,
+      persona: 'default_male',
+    });
+    expect(fallback7.source).toBe('deterministic');
+  });
+
+  it('uses configured endpoint when customEndpoint is empty/whitespace and rejects unsafe non-empty override', async () => {
+    const telemetry = makeTelemetry();
+    const calledUrls: string[] = [];
+    const adapter = new HttpLlmSummaryAdapter({
+      endpoint: 'https://llm.example.com/summary',
+      fetch: async (url) => {
+        calledUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            headline: 'Solid Round',
+            spokenText: 'Nice work keeping the jab busy.',
+            strengths: ['Active jab'],
+            improvements: ['Head movement'],
+          }),
+        };
+      },
+    });
+
+    const resEmpty = await adapter.generateSummary({
+      telemetry,
+      persona: 'default_male',
+      customEndpoint: '',
+    });
+    const resSpaces = await adapter.generateSummary({
+      telemetry,
+      persona: 'default_male',
+      customEndpoint: '   ',
+    });
+    expect(resEmpty.source).toBe('llm');
+    expect(resSpaces.source).toBe('llm');
+    expect(calledUrls).toEqual([
+      'https://llm.example.com/summary',
+      'https://llm.example.com/summary',
+    ]);
+
+    const resUnsafe = await adapter.generateSummary({
+      telemetry,
+      persona: 'default_male',
+      customEndpoint: 'javascript:alert(1)',
+    });
+    expect(resUnsafe.source).toBe('deterministic');
+  });
+
+  it('sanitizes external NaN/Infinity telemetry and formats singular punch grammar in DeterministicSummaryAdapter', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+    const weirdTelemetry = makeTelemetry({
+      elapsedSeconds: NaN,
+      totalPunches: 1,
+      leftPunches: 1,
+      rightPunches: 0,
+      punchesPerMinute: Infinity,
+      guardDisciplinePercent: NaN,
+      paceDropOffPercent: Infinity,
+    });
+
+    const summary = await adapter.generateSummary({
+      telemetry: weirdTelemetry,
+      persona: 'default_male',
+    });
+
+    expect(summary.spokenText).toContain('1 punch,');
+    expect(summary.spokenText).not.toContain('NaN');
+    expect(summary.spokenText).not.toContain('Infinity');
+    expect(Number.isFinite(summary.scorecard.elapsedSeconds)).toBe(true);
+    expect(Number.isFinite(summary.scorecard.punchesPerMinute)).toBe(true);
   });
 });

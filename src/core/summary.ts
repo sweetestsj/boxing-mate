@@ -9,8 +9,27 @@ import type {
   VoicePersonaId,
 } from './types';
 
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+function safeNonNegative(value: number, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value
+    : fallback;
+}
+
+function safePercent(value: number, fallback = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, Math.min(100, value));
+}
+
+function pluralizePunches(count: number): string {
+  return `${count} ${count === 1 ? 'punch' : 'punches'}`;
+}
+
 function formatWorkedTime(elapsedSeconds: number): string {
-  const safeSeconds = Math.max(0, Math.round(elapsedSeconds));
+  const safeSeconds = Math.max(0, Math.round(safeNonNegative(elapsedSeconds)));
   const mins = Math.floor(safeSeconds / 60);
   const secs = safeSeconds % 60;
   if (mins === 0) {
@@ -24,22 +43,27 @@ function formatWorkedTime(elapsedSeconds: number): string {
 
 function computeGrade(telemetry: RoundTelemetry): string {
   let score = 70;
+  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
+  const ppm = safeNonNegative(telemetry.punchesPerMinute);
+  const guardDiscipline = safePercent(telemetry.guardDisciplinePercent, 100);
+  const paceDrop = safeNonNegative(telemetry.paceDropOffPercent);
+  const lulls = Math.round(safeNonNegative(telemetry.lullCount));
 
-  if (telemetry.punchesPerMinute >= 55) {
+  if (ppm >= 55) {
     score += 12;
-  } else if (telemetry.punchesPerMinute >= 35) {
+  } else if (ppm >= 35) {
     score += 7;
-  } else if (telemetry.totalPunches === 0) {
+  } else if (totalPunches === 0) {
     score -= 20;
-  } else if (telemetry.punchesPerMinute < 20) {
+  } else if (ppm < 20) {
     score -= 8;
   }
 
-  if (telemetry.guardDisciplinePercent >= 92) {
+  if (guardDiscipline >= 92) {
     score += 10;
-  } else if (telemetry.guardDisciplinePercent >= 80) {
+  } else if (guardDiscipline >= 80) {
     score += 4;
-  } else if (telemetry.guardDisciplinePercent < 65) {
+  } else if (guardDiscipline < 65) {
     score -= 12;
   }
 
@@ -51,10 +75,10 @@ function computeGrade(telemetry: RoundTelemetry): string {
     score -= 6;
   }
 
-  if (telemetry.paceDropOffPercent >= 30) {
+  if (paceDrop >= 30) {
     score -= 8;
   }
-  score -= Math.min(12, telemetry.lullCount * 4);
+  score -= Math.min(12, lulls * 4);
 
   if (score >= 92) return 'A';
   if (score >= 86) return 'B+';
@@ -67,15 +91,17 @@ function computeGrade(telemetry: RoundTelemetry): string {
 function buildScorecard(telemetry: RoundTelemetry): RoundScorecard {
   return {
     roundDurationSeconds: telemetry.roundDurationSeconds,
-    elapsedSeconds: Math.max(0, Math.round(telemetry.elapsedSeconds * 10) / 10),
-    totalPunches: telemetry.totalPunches,
-    leftPunches: telemetry.leftPunches,
-    rightPunches: telemetry.rightPunches,
-    punchesPerMinute: Math.round(telemetry.punchesPerMinute * 10) / 10,
-    guardDisciplinePercent: Math.round(telemetry.guardDisciplinePercent * 10) / 10,
-    paceDropOffPercent: Math.round(telemetry.paceDropOffPercent * 10) / 10,
-    guardDrops: telemetry.guardDropCount,
-    lulls: telemetry.lullCount,
+    elapsedSeconds: Math.round(safeNonNegative(telemetry.elapsedSeconds) * 10) / 10,
+    totalPunches: Math.round(safeNonNegative(telemetry.totalPunches)),
+    leftPunches: Math.round(safeNonNegative(telemetry.leftPunches)),
+    rightPunches: Math.round(safeNonNegative(telemetry.rightPunches)),
+    punchesPerMinute: Math.round(safeNonNegative(telemetry.punchesPerMinute) * 10) / 10,
+    guardDisciplinePercent:
+      Math.round(safePercent(telemetry.guardDisciplinePercent, 100) * 10) / 10,
+    paceDropOffPercent:
+      Math.round(safeNonNegative(telemetry.paceDropOffPercent) * 10) / 10,
+    guardDrops: Math.round(safeNonNegative(telemetry.guardDropCount)),
+    lulls: Math.round(safeNonNegative(telemetry.lullCount)),
     headMovement: telemetry.headMovementRating,
     grade: computeGrade(telemetry),
   };
@@ -83,20 +109,24 @@ function buildScorecard(telemetry: RoundTelemetry): RoundScorecard {
 
 function buildStrengths(telemetry: RoundTelemetry): string[] {
   const strengths: string[] = [];
+  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
+  const ppm = safeNonNegative(telemetry.punchesPerMinute);
+  const guardDiscipline = safePercent(telemetry.guardDisciplinePercent, 100);
+  const paceDrop = safeNonNegative(telemetry.paceDropOffPercent);
 
-  if (telemetry.guardDisciplinePercent >= 85) {
+  if (guardDiscipline >= 85) {
     strengths.push(
-      `Strong guard discipline at ${Math.round(telemetry.guardDisciplinePercent)}% with clean chin protection.`,
+      `Strong guard discipline at ${Math.round(guardDiscipline)}% with clean chin protection.`,
     );
   }
-  if (telemetry.totalPunches > 0 && telemetry.punchesPerMinute >= 40) {
+  if (totalPunches > 0 && ppm >= 40) {
     strengths.push(
-      `High work rate averaging ${Math.round(telemetry.punchesPerMinute)} punches per minute.`,
+      `High work rate averaging ${Math.round(ppm)} punches per minute.`,
     );
   }
-  if (telemetry.paceDropOffPercent <= 15 && telemetry.totalPunches >= 10) {
+  if (paceDrop <= 15 && totalPunches >= 10) {
     strengths.push(
-      `Steady pacing throughout the round with only ${Math.round(telemetry.paceDropOffPercent)}% drop-off.`,
+      `Steady pacing throughout the round with only ${Math.round(paceDrop)}% drop-off.`,
     );
   }
   if (telemetry.headMovementRating !== 'low') {
@@ -107,8 +137,8 @@ function buildStrengths(telemetry: RoundTelemetry): string[] {
 
   if (strengths.length === 0) {
     strengths.push(
-      telemetry.totalPunches > 0
-        ? `Completed ${formatWorkedTime(telemetry.elapsedSeconds)} and landed ${telemetry.totalPunches} punches.`
+      totalPunches > 0
+        ? `Completed ${formatWorkedTime(telemetry.elapsedSeconds)} and landed ${pluralizePunches(totalPunches)}.`
         : `Completed ${formatWorkedTime(telemetry.elapsedSeconds)} of ring time — ready to turn up the output.`,
     );
   }
@@ -118,12 +148,19 @@ function buildStrengths(telemetry: RoundTelemetry): string[] {
 
 function buildImprovements(telemetry: RoundTelemetry): string[] {
   const focuses: string[] = [];
+  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
+  const guardDrops = Math.round(safeNonNegative(telemetry.guardDropCount));
+  const leftGuardDrops = Math.round(safeNonNegative(telemetry.leftGuardDropCount));
+  const rightGuardDrops = Math.round(safeNonNegative(telemetry.rightGuardDropCount));
+  const guardDiscipline = safePercent(telemetry.guardDisciplinePercent, 100);
+  const paceDrop = safeNonNegative(telemetry.paceDropOffPercent);
+  const lulls = Math.round(safeNonNegative(telemetry.lullCount));
 
-  if (telemetry.guardDropCount > 0 || telemetry.guardDisciplinePercent < 85) {
+  if (guardDrops > 0 || guardDiscipline < 85) {
     const worseSide =
-      telemetry.leftGuardDropCount > telemetry.rightGuardDropCount
+      leftGuardDrops > rightGuardDrops
         ? 'left'
-        : telemetry.rightGuardDropCount > telemetry.leftGuardDropCount
+        : rightGuardDrops > leftGuardDrops
           ? 'right'
           : 'rear and lead';
     focuses.push(
@@ -131,9 +168,9 @@ function buildImprovements(telemetry: RoundTelemetry): string[] {
     );
   }
 
-  if (telemetry.paceDropOffPercent >= 25) {
+  if (paceDrop >= 25) {
     focuses.push(
-      `Manage pacing late in the round to cut the ${Math.round(telemetry.paceDropOffPercent)}% output drop-off.`,
+      `Manage pacing late in the round to cut the ${Math.round(paceDrop)}% output drop-off.`,
     );
   }
 
@@ -143,7 +180,7 @@ function buildImprovements(telemetry: RoundTelemetry): string[] {
     );
   }
 
-  if (telemetry.lullCount > 0 || telemetry.totalPunches === 0) {
+  if (lulls > 0 || totalPunches === 0) {
     focuses.push(
       'Use active feints and single jabs to eliminate 5-second lulls.',
     );
@@ -159,13 +196,14 @@ function buildImprovements(telemetry: RoundTelemetry): string[] {
 }
 
 function buildHeadline(telemetry: RoundTelemetry, grade: string): string {
-  if (telemetry.totalPunches === 0) {
+  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
+  if (totalPunches === 0) {
     return `Round Complete (${grade}) — Find Your Rhythm`;
   }
   if (grade === 'A' || grade === 'B+') {
-    return `Sharp Round (${grade}) — ${telemetry.totalPunches} Punches Landed`;
+    return `Sharp Round (${grade}) — ${pluralizePunches(totalPunches)} Landed`;
   }
-  return `Solid Effort (${grade}) — ${telemetry.totalPunches} Total Punches`;
+  return `Solid Effort (${grade}) — ${totalPunches} Total ${totalPunches === 1 ? 'Punch' : 'Punches'}`;
 }
 
 function buildSpokenScript(
@@ -174,12 +212,17 @@ function buildSpokenScript(
   improvements: string[],
 ): string {
   const worked = formatWorkedTime(telemetry.elapsedSeconds);
-  const guardPct = Math.round(telemetry.guardDisciplinePercent);
-  const paceDrop = Math.round(telemetry.paceDropOffPercent);
+  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
+  const leftPunches = Math.round(safeNonNegative(telemetry.leftPunches));
+  const rightPunches = Math.round(safeNonNegative(telemetry.rightPunches));
+  const guardPct = Math.round(safePercent(telemetry.guardDisciplinePercent, 100));
+  const paceDrop = Math.round(safeNonNegative(telemetry.paceDropOffPercent));
   const headLabel = telemetry.headMovementRating;
+  const guardDrops = Math.round(safeNonNegative(telemetry.guardDropCount));
+  const lulls = Math.round(safeNonNegative(telemetry.lullCount));
 
   const focusPhrase =
-    telemetry.guardDropCount > 0 || guardPct < 85
+    guardDrops > 0 || guardPct < 85
       ? 'snap that guard straight back to your chin'
       : paceDrop >= 25
         ? 'keep your late-round pace steady'
@@ -190,14 +233,14 @@ function buildSpokenScript(
   const secondaryFocus =
     improvements.length > 1 && headLabel === 'low' && guardPct < 85
       ? ' and move your head after combos'
-      : improvements.length > 1 && telemetry.lullCount > 0
+      : improvements.length > 1 && lulls > 0
         ? ' and cut out the mid-round lulls'
         : '';
 
   if (persona === 'old_school_cornerman') {
     return (
-      `Time, kid! In ${worked} you threw ${telemetry.totalPunches} punches, ` +
-      `${telemetry.leftPunches} left and ${telemetry.rightPunches} right. ` +
+      `Time, kid! In ${worked} you threw ${pluralizePunches(totalPunches)}, ` +
+      `${leftPunches} left and ${rightPunches} right. ` +
       `Guard held at ${guardPct} percent with ${paceDrop} percent pace drop-off ` +
       `and ${headLabel} head movement. Next round, ${focusPhrase}${secondaryFocus}. ` +
       `Deep breath, water up, back to work.`
@@ -206,16 +249,16 @@ function buildSpokenScript(
 
   if (persona === 'calm_technician') {
     return (
-      `Round complete at ${worked}. Output totaled ${telemetry.totalPunches} punches ` +
-      `with ${telemetry.leftPunches} lefts and ${telemetry.rightPunches} rights. ` +
+      `Round complete at ${worked}. Output totaled ${pluralizePunches(totalPunches)} ` +
+      `with ${leftPunches} left and ${rightPunches} right. ` +
       `Guard discipline scored ${guardPct} percent, pace drop-off was ${paceDrop} percent, ` +
       `and head movement rated ${headLabel}. Next round priority: ${focusPhrase}${secondaryFocus}.`
     );
   }
 
   return (
-    `Great round! Over ${worked} you threw ${telemetry.totalPunches} punches, ` +
-    `${telemetry.leftPunches} left and ${telemetry.rightPunches} right. ` +
+    `Great round! Over ${worked} you threw ${pluralizePunches(totalPunches)}, ` +
+    `${leftPunches} left and ${rightPunches} right. ` +
     `Your guard discipline was ${guardPct} percent with ${paceDrop} percent pace drop-off ` +
     `and ${headLabel} head movement. Next round, ${focusPhrase}${secondaryFocus} — stay sharp!`
   );
@@ -259,16 +302,20 @@ export interface HttpLlmSummaryAdapterOptions {
 const DEFAULT_LLM_TIMEOUT_MS = 6000;
 const MAX_LLM_TEXT_LENGTH = 1000;
 
+function isValidCleanText(value: unknown, maxLength: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim() !== '' &&
+    value.length <= maxLength &&
+    !CONTROL_CHAR_RE.test(value)
+  );
+}
+
 function isNonEmptyStringArray(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&
     value.length > 0 &&
-    value.every(
-      (item) =>
-        typeof item === 'string' &&
-        item.trim() !== '' &&
-        item.length <= MAX_LLM_TEXT_LENGTH,
-    )
+    value.every((item) => isValidCleanText(item, MAX_LLM_TEXT_LENGTH))
   );
 }
 
@@ -303,10 +350,12 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
   }
 
   async generateSummary(request: SummaryRequest): Promise<CornermanSummary> {
-    const targetEndpoint =
-      request.customEndpoint !== undefined
-        ? sanitizeCustomVoiceEndpoint(request.customEndpoint)
-        : this.endpoint;
+    const hasOverride =
+      typeof request.customEndpoint === 'string' &&
+      request.customEndpoint.trim() !== '';
+    const targetEndpoint = hasOverride
+      ? sanitizeCustomVoiceEndpoint(request.customEndpoint)
+      : this.endpoint;
 
     if (!this.fetchFn || targetEndpoint === '') {
       return this.fallbackAdapter.generateSummary(request);
@@ -389,12 +438,8 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
     const improvements = getOwn('improvements');
 
     if (
-      typeof headline !== 'string' ||
-      headline.trim() === '' ||
-      headline.length > MAX_LLM_TEXT_LENGTH ||
-      typeof spokenText !== 'string' ||
-      spokenText.trim() === '' ||
-      spokenText.length > MAX_LLM_TEXT_LENGTH * 2 ||
+      !isValidCleanText(headline, MAX_LLM_TEXT_LENGTH) ||
+      !isValidCleanText(spokenText, MAX_LLM_TEXT_LENGTH * 2) ||
       !isNonEmptyStringArray(strengths) ||
       !isNonEmptyStringArray(improvements)
     ) {

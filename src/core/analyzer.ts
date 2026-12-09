@@ -16,7 +16,9 @@ export const DEFAULT_GUARD_DROP_DEBOUNCE_MS = 450;
 export const DEFAULT_LULL_THRESHOLD_MS = 5000;
 export const DEFAULT_HEAD_WINDOW_MS = 3000;
 export const DEFAULT_MIN_VISIBILITY = 0.45;
+export const DEFAULT_MAX_FRAME_GAP_MS = 1500;
 
+const MIN_EFFECTIVE_ELAPSED_MS = 1;
 const MIN_SHOULDER_WIDTH = 0.03;
 const PUNCH_EXTEND_REACH_RATIO = 1.12;
 const PUNCH_RETRACT_REACH_RATIO = 0.95;
@@ -42,20 +44,21 @@ export interface BoxingAnalyzerOptions {
   lullThresholdMs?: number;
   headWindowMs?: number;
   minVisibility?: number;
+  maxFrameGapMs?: number;
 }
 
 interface ArmTrackingState {
   phase: 'retracted' | 'extended';
   lastWrist: PoseLandmark | null;
-  lastPunchTimestampMs: number | null;
-  dropCandidateStartMs: number | null;
+  lastPunchActiveOffsetMs: number | null;
+  dropCandidateActiveStartMs: number | null;
   dropActive: boolean;
   activeDropEventIndex: number | null;
   dropCountedInDisciplineMs: number;
 }
 
 interface HeadSample {
-  timestampMs: number;
+  activeOffsetMs: number;
   normX: number;
   normY: number;
 }
@@ -64,12 +67,21 @@ function createInitialArmState(): ArmTrackingState {
   return {
     phase: 'retracted',
     lastWrist: null,
-    lastPunchTimestampMs: null,
-    dropCandidateStartMs: null,
+    lastPunchActiveOffsetMs: null,
+    dropCandidateActiveStartMs: null,
     dropActive: false,
     activeDropEventIndex: null,
     dropCountedInDisciplineMs: 0,
   };
+}
+
+function clearTransientArmTracking(arm: ArmTrackingState): void {
+  arm.phase = 'retracted';
+  arm.lastWrist = null;
+  arm.dropCandidateActiveStartMs = null;
+  arm.dropActive = false;
+  arm.activeDropEventIndex = null;
+  arm.dropCountedInDisciplineMs = 0;
 }
 
 function resolveDuration(candidate: unknown): RoundDurationSeconds {
@@ -148,14 +160,22 @@ function classifyHeadMovement(variance: number): HeadMovementRating {
 }
 
 function roundMetric(value: number, decimals = 1): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
   const factor = 10 ** decimals;
-  return Math.round(value * factor) / factor;
+  const rounded = Math.round(value * factor) / factor;
+  return Number.isFinite(rounded) ? rounded : 0;
 }
 
 /**
  * Pure, deterministic, DOM-free boxing pose heuristics engine.
  * Processes timestamped MediaPipe 33-landmark `PoseFrame`s to extract punch volume,
  * guard discipline, inactivity lulls, head movement variance, and candidate cues.
+ *
+ * Tracks active elapsed time independently of wall-clock pauses and frame discontinuities
+ * (`dt > maxFrameGapMs` or explicit `notifyPause()`), preventing phantom guard drops,
+ * false inactivity lulls, or skewed pace splits across pauses.
  */
 export class BoxingAnalyzer {
   private roundDurationSeconds: RoundDurationSeconds;
@@ -163,15 +183,18 @@ export class BoxingAnalyzer {
   private readonly lullThresholdMs: number;
   private readonly headWindowMs: number;
   private readonly minVisibility: number;
+  private readonly maxFrameGapMs: number;
 
-  private firstFrameTimestampMs: number | null = null;
   private lastTimestampMs: number | null = null;
-  private lastActivityTimestampMs: number | null = null;
+  private activeElapsedMs = 0;
+  private lastActivityActiveOffsetMs = 0;
+  private hasPauseBreak = false;
 
   private leftArm: ArmTrackingState = createInitialArmState();
   private rightArm: ArmTrackingState = createInitialArmState();
 
   private punchEvents: PunchEvent[] = [];
+  private punchActiveOffsetsMs: number[] = [];
   private leftPunches = 0;
   private rightPunches = 0;
 
@@ -220,6 +243,23 @@ export class BoxingAnalyzer {
       options.minVisibility <= 1
         ? options.minVisibility
         : DEFAULT_MIN_VISIBILITY;
+    this.maxFrameGapMs =
+      typeof options?.maxFrameGapMs === 'number' &&
+      Number.isFinite(options.maxFrameGapMs) &&
+      options.maxFrameGapMs > 0
+        ? options.maxFrameGapMs
+        : DEFAULT_MAX_FRAME_GAP_MS;
+  }
+
+  /**
+   * Signals an explicit pause / tracking break so the next resumed frame does not
+   * bridge transient guard drops, velocity spikes, or rolling head samples across the pause.
+   */
+  notifyPause(): void {
+    this.hasPauseBreak = true;
+    clearTransientArmTracking(this.leftArm);
+    clearTransientArmTracking(this.rightArm);
+    this.headSamples = [];
   }
 
   /**
@@ -229,12 +269,14 @@ export class BoxingAnalyzer {
     if (roundDurationSeconds !== undefined) {
       this.roundDurationSeconds = resolveDuration(roundDurationSeconds);
     }
-    this.firstFrameTimestampMs = null;
     this.lastTimestampMs = null;
-    this.lastActivityTimestampMs = null;
+    this.activeElapsedMs = 0;
+    this.lastActivityActiveOffsetMs = 0;
+    this.hasPauseBreak = false;
     this.leftArm = createInitialArmState();
     this.rightArm = createInitialArmState();
     this.punchEvents = [];
+    this.punchActiveOffsetsMs = [];
     this.leftPunches = 0;
     this.rightPunches = 0;
     this.guardDropEvents = [];
@@ -309,16 +351,28 @@ export class BoxingAnalyzer {
       return [];
     }
 
-    const dtMs =
+    const rawDtMs =
       this.lastTimestampMs === null ? 0 : timestampMs - this.lastTimestampMs;
-    if (this.firstFrameTimestampMs === null) {
-      this.firstFrameTimestampMs = timestampMs;
-    }
-    if (this.lastActivityTimestampMs === null) {
-      this.lastActivityTimestampMs = timestampMs;
-    }
-    this.lastTimestampMs = timestampMs;
+    const isTrackingGap =
+      this.hasPauseBreak ||
+      (this.lastTimestampMs !== null && rawDtMs > this.maxFrameGapMs);
 
+    this.lastTimestampMs = timestampMs;
+    this.hasPauseBreak = false;
+
+    if (isTrackingGap) {
+      clearTransientArmTracking(this.leftArm);
+      clearTransientArmTracking(this.rightArm);
+      this.headSamples = [];
+    }
+
+    const dtMs = isTrackingGap ? 0 : rawDtMs;
+    if (dtMs > 0) {
+      this.activeElapsedMs += dtMs;
+      this.evaluatedHandSlotMs += 2 * dtMs;
+    }
+
+    const activeNowMs = this.activeElapsedMs;
     const shoulderMidX = (leftShoulder.x + rightShoulder.x) / 2;
     const shoulderMidY = (leftShoulder.y + rightShoulder.y) / 2;
     const chinY = nose.y + (shoulderMidY - nose.y) * 0.45;
@@ -334,12 +388,14 @@ export class BoxingAnalyzer {
       leftWrist,
       shoulderWidth,
       timestampMs,
+      activeNowMs,
       dtMs,
     );
     if (leftPunch) {
       this.leftPunches += 1;
       this.punchEvents.push(leftPunch);
-      this.lastActivityTimestampMs = timestampMs;
+      this.punchActiveOffsetsMs.push(activeNowMs);
+      this.lastActivityActiveOffsetMs = activeNowMs;
       this.lullActive = false;
     }
 
@@ -351,20 +407,18 @@ export class BoxingAnalyzer {
       rightWrist,
       shoulderWidth,
       timestampMs,
+      activeNowMs,
       dtMs,
     );
     if (rightPunch) {
       this.rightPunches += 1;
       this.punchEvents.push(rightPunch);
-      this.lastActivityTimestampMs = timestampMs;
+      this.punchActiveOffsetsMs.push(activeNowMs);
+      this.lastActivityActiveOffsetMs = activeNowMs;
       this.lullActive = false;
     }
 
     // 2. Guard discipline (non-punching hand dropping below chin/shoulder threshold)
-    if (dtMs > 0) {
-      this.evaluatedHandSlotMs += 2 * dtMs;
-    }
-
     const leftGuardCue = this.updateArmGuard(
       'left',
       this.leftArm,
@@ -373,6 +427,7 @@ export class BoxingAnalyzer {
       chinY,
       shoulderWidth,
       timestampMs,
+      activeNowMs,
       dtMs,
     );
     if (leftGuardCue) {
@@ -387,14 +442,15 @@ export class BoxingAnalyzer {
       chinY,
       shoulderWidth,
       timestampMs,
+      activeNowMs,
       dtMs,
     );
     if (rightGuardCue) {
       candidates.push(rightGuardCue);
     }
 
-    // 3. Lull detection (5+ s without a punch)
-    const inactivityMs = timestampMs - this.lastActivityTimestampMs;
+    // 3. Lull detection (5+ s active time without a punch)
+    const inactivityMs = activeNowMs - this.lastActivityActiveOffsetMs;
     if (inactivityMs >= this.lullThresholdMs) {
       this.longestLullSeconds = Math.max(
         this.longestLullSeconds,
@@ -415,22 +471,26 @@ export class BoxingAnalyzer {
       );
     }
 
-    // 4. Rolling head movement variance
+    // 4. Rolling head movement variance (measured in active time)
     const normNoseX = (nose.x - shoulderMidX) / shoulderWidth;
     const normNoseY = (nose.y - shoulderMidY) / shoulderWidth;
-    this.headSamples.push({ timestampMs, normX: normNoseX, normY: normNoseY });
-    const windowCutoff = timestampMs - this.headWindowMs;
+    this.headSamples.push({
+      activeOffsetMs: activeNowMs,
+      normX: normNoseX,
+      normY: normNoseY,
+    });
+    const windowCutoff = activeNowMs - this.headWindowMs;
     while (
       this.headSamples.length > 0 &&
-      this.headSamples[0].timestampMs < windowCutoff
+      this.headSamples[0].activeOffsetMs < windowCutoff
     ) {
       this.headSamples.shift();
     }
 
     const windowSpanMs =
       this.headSamples.length >= 2
-        ? this.headSamples[this.headSamples.length - 1].timestampMs -
-          this.headSamples[0].timestampMs
+        ? this.headSamples[this.headSamples.length - 1].activeOffsetMs -
+          this.headSamples[0].activeOffsetMs
         : 0;
 
     if (
@@ -474,16 +534,15 @@ export class BoxingAnalyzer {
     }
 
     // 5. Positive reinforcement cue for sustained crisp pace + high guard discipline
-    const analyzedSpanMs = timestampMs - this.firstFrameTimestampMs;
     if (
-      analyzedSpanMs >= POSITIVE_WINDOW_MS &&
+      activeNowMs >= POSITIVE_WINDOW_MS &&
       !this.leftArm.dropActive &&
       !this.rightArm.dropActive
     ) {
-      const recentCutoff = timestampMs - POSITIVE_WINDOW_MS;
+      const recentCutoff = activeNowMs - POSITIVE_WINDOW_MS;
       let recentPunches = 0;
-      for (let i = this.punchEvents.length - 1; i >= 0; i -= 1) {
-        if (this.punchEvents[i].timestampMs >= recentCutoff) {
+      for (let i = this.punchActiveOffsetsMs.length - 1; i >= 0; i -= 1) {
+        if (this.punchActiveOffsetsMs[i] >= recentCutoff) {
           recentPunches += 1;
         } else {
           break;
@@ -510,13 +569,14 @@ export class BoxingAnalyzer {
   }
 
   private updateArmPunch(
-    _side: PunchSide,
+    side: PunchSide,
     arm: ArmTrackingState,
     shoulder: PoseLandmark,
     elbow: PoseLandmark,
     wrist: PoseLandmark,
     shoulderWidth: number,
     timestampMs: number,
+    activeNowMs: number,
     dtMs: number,
   ): PunchEvent | null {
     const reachRatio = distance3D(shoulder, wrist) / shoulderWidth;
@@ -540,8 +600,8 @@ export class BoxingAnalyzer {
     }
 
     const refractoryElapsed =
-      arm.lastPunchTimestampMs === null ||
-      timestampMs - arm.lastPunchTimestampMs >= PUNCH_REFRACTORY_MS;
+      arm.lastPunchActiveOffsetMs === null ||
+      activeNowMs - arm.lastPunchActiveOffsetMs >= PUNCH_REFRACTORY_MS;
 
     if (
       refractoryElapsed &&
@@ -550,10 +610,10 @@ export class BoxingAnalyzer {
       speedNorm >= PUNCH_MIN_SPEED_NORM
     ) {
       arm.phase = 'extended';
-      arm.lastPunchTimestampMs = timestampMs;
+      arm.lastPunchActiveOffsetMs = activeNowMs;
       return {
         timestampMs,
-        side: _side,
+        side,
         peakVelocity: roundMetric(speedNorm, 2),
       };
     }
@@ -569,14 +629,15 @@ export class BoxingAnalyzer {
     chinY: number,
     shoulderWidth: number,
     timestampMs: number,
+    activeNowMs: number,
     dtMs: number,
   ): CoachingCue | null {
     const recentlyPunched =
-      arm.lastPunchTimestampMs !== null &&
-      timestampMs - arm.lastPunchTimestampMs <= PUNCH_GUARD_GRACE_MS;
+      arm.lastPunchActiveOffsetMs !== null &&
+      activeNowMs - arm.lastPunchActiveOffsetMs <= PUNCH_GUARD_GRACE_MS;
 
     if (arm.phase === 'extended' || recentlyPunched) {
-      arm.dropCandidateStartMs = null;
+      arm.dropCandidateActiveStartMs = null;
       arm.dropActive = false;
       arm.activeDropEventIndex = null;
       arm.dropCountedInDisciplineMs = 0;
@@ -590,20 +651,20 @@ export class BoxingAnalyzer {
     const isDropped = wrist.y > guardThresholdY;
 
     if (!isDropped) {
-      arm.dropCandidateStartMs = null;
+      arm.dropCandidateActiveStartMs = null;
       arm.dropActive = false;
       arm.activeDropEventIndex = null;
       arm.dropCountedInDisciplineMs = 0;
       return null;
     }
 
-    if (arm.dropCandidateStartMs === null) {
-      arm.dropCandidateStartMs = timestampMs;
+    if (arm.dropCandidateActiveStartMs === null) {
+      arm.dropCandidateActiveStartMs = activeNowMs;
       arm.dropCountedInDisciplineMs = 0;
       return null;
     }
 
-    const dropDurationMs = timestampMs - arm.dropCandidateStartMs;
+    const dropDurationMs = activeNowMs - arm.dropCandidateActiveStartMs;
     if (dropDurationMs < this.guardDropDebounceMs) {
       return null;
     }
@@ -626,7 +687,6 @@ export class BoxingAnalyzer {
         this.rightGuardDropCount += 1;
       }
 
-      // Attribute the sustained onset window into dropped slot ms cleanly
       const onsetAccounted = Math.min(
         dropDurationMs,
         this.evaluatedHandSlotMs / 2 - arm.dropCountedInDisciplineMs,
@@ -693,48 +753,47 @@ export class BoxingAnalyzer {
    * Produces a clean, JSON-serializable `RoundTelemetry` snapshot for live HUD or Loop 2 summary.
    */
   getTelemetry(elapsedActiveMs?: number): RoundTelemetry {
-    const inferredElapsedMs =
-      this.firstFrameTimestampMs !== null && this.lastTimestampMs !== null
-        ? Math.max(0, this.lastTimestampMs - this.firstFrameTimestampMs)
-        : 0;
     const rawElapsedMs =
       typeof elapsedActiveMs === 'number' &&
       Number.isFinite(elapsedActiveMs) &&
       elapsedActiveMs >= 0
         ? elapsedActiveMs
-        : inferredElapsedMs;
+        : this.activeElapsedMs;
 
-    const elapsedSeconds = roundMetric(rawElapsedMs / 1000, 2);
+    const hasMeasurableElapsed = rawElapsedMs >= MIN_EFFECTIVE_ELAPSED_MS;
+    const elapsedSeconds = hasMeasurableElapsed
+      ? roundMetric(rawElapsedMs / 1000, 2)
+      : 0;
     const totalPunches = this.leftPunches + this.rightPunches;
-    const punchesPerMinute =
-      rawElapsedMs > 0
-        ? roundMetric((totalPunches * 60_000) / rawElapsedMs, 1)
-        : 0;
+    const punchesPerMinute = hasMeasurableElapsed
+      ? roundMetric((totalPunches * 60_000) / rawElapsedMs, 1)
+      : 0;
 
     let earlyHalfPpm = 0;
     let lateHalfPpm = 0;
     let paceDropOffPercent = 0;
 
-    if (rawElapsedMs > 0) {
-      const originMs = this.firstFrameTimestampMs ?? 0;
+    if (hasMeasurableElapsed) {
       const midpointMs = rawElapsedMs / 2;
       let earlyCount = 0;
       let lateCount = 0;
-      for (const punch of this.punchEvents) {
-        if (punch.timestampMs - originMs < midpointMs) {
+      for (const punchActiveOffset of this.punchActiveOffsetsMs) {
+        if (punchActiveOffset < midpointMs) {
           earlyCount += 1;
         } else {
           lateCount += 1;
         }
       }
-      const halfMinutes = rawElapsedMs / 2 / 60_000;
-      earlyHalfPpm = roundMetric(earlyCount / halfMinutes, 1);
-      lateHalfPpm = roundMetric(lateCount / halfMinutes, 1);
-      if (earlyHalfPpm > 0 && lateHalfPpm < earlyHalfPpm) {
-        paceDropOffPercent = roundMetric(
-          ((earlyHalfPpm - lateHalfPpm) / earlyHalfPpm) * 100,
-          1,
-        );
+      const halfMinutes = rawElapsedMs / 120_000;
+      if (halfMinutes > 0 && Number.isFinite(halfMinutes)) {
+        earlyHalfPpm = roundMetric(earlyCount / halfMinutes, 1);
+        lateHalfPpm = roundMetric(lateCount / halfMinutes, 1);
+        if (earlyHalfPpm > 0 && lateHalfPpm < earlyHalfPpm) {
+          paceDropOffPercent = roundMetric(
+            ((earlyHalfPpm - lateHalfPpm) / earlyHalfPpm) * 100,
+            1,
+          );
+        }
       }
     }
 
