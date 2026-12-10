@@ -53,3 +53,11 @@ services:
       VITE_API_PROXY_TARGET: "http://boxing-mate-api-dev:5853"
     depends_on:
       - boxing-mate-api-dev
+
+  kokoro-tts:
+    profiles:
+      - kokoro
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8880:8880"

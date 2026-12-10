@@ -19,6 +19,7 @@ import {
 } from '../hybridVoice';
 import {
   WebSpeechVoiceAdapter,
+  selectVoiceForPersona,
   type SpeechSynthesisLike,
   type SpeechUtteranceLike,
 } from '../webSpeechVoice';
@@ -196,6 +197,82 @@ describe('WebSpeechVoiceAdapter', () => {
     adapter.stop();
     await pending;
     expect(cancelled).toBeGreaterThanOrEqual(2);
+  });
+
+  it('ranks Natural/Neural/Google/Enhanced/Premium/Siri voices ahead of robotic defaults and tunes pitch/rate for all 7 personas', async () => {
+    const voices = [
+      { name: 'eSpeak Robotic Male (Compact)', lang: 'en-US', default: true },
+      { name: 'David', lang: 'en-US' },
+      { name: 'Google US English Female', lang: 'en-US' },
+      { name: 'Microsoft Andrew Online (Natural) - English', lang: 'en-US' },
+      { name: 'Ava (Enhanced)', lang: 'en-US' },
+      { name: 'Microsoft Jenny (Neural)', lang: 'en-US' },
+    ];
+
+    expect(selectVoiceForPersona(voices, 'default_male')?.name).toBe(
+      'Microsoft Andrew Online (Natural) - English',
+    );
+    expect(selectVoiceForPersona(voices, 'drill_sergeant')?.name).toBe(
+      'Microsoft Andrew Online (Natural) - English',
+    );
+    expect(selectVoiceForPersona(voices, 'default_female')?.name).toBe(
+      'Microsoft Jenny (Neural)',
+    );
+    expect(
+      selectVoiceForPersona(
+        [
+          { name: 'Samantha (Compact)', lang: 'en-US', default: true },
+          { name: 'Siri Female (Premium)', lang: 'en-US' },
+        ],
+        'default_female',
+      )?.name,
+    ).toBe('Siri Female (Premium)');
+    expect(
+      selectVoiceForPersona(
+        [
+          { name: 'Default Robotic', lang: 'en-US', default: true },
+          { name: 'Google UK English Male', lang: 'en-GB' },
+        ],
+        'zen_counterpuncher',
+      )?.name,
+    ).toBe('Google UK English Male');
+
+    const spoken: SpeechUtteranceLike[] = [];
+    const adapter = new WebSpeechVoiceAdapter({
+      synthesis: {
+        speak(utt) {
+          spoken.push(utt);
+        },
+        cancel() {},
+        getVoices: () => voices,
+      },
+      createUtterance: (text) => ({
+        text,
+        lang: '',
+        pitch: 1,
+        rate: 1,
+        volume: 1,
+        voice: null,
+        onend: null,
+        onerror: null,
+      }),
+    });
+
+    const pDrill = adapter.speak('Hands up now!', { persona: 'drill_sergeant' });
+    expect(spoken[0].rate).toBeGreaterThan(1.08);
+    expect(spoken[0].pitch).toBeLessThan(0.85);
+    expect(spoken[0].voice?.name).toBe(
+      'Microsoft Andrew Online (Natural) - English',
+    );
+    spoken[0].onend?.();
+    await pDrill;
+
+    const pZen = adapter.speak('Breathe and flow.', {
+      persona: 'zen_counterpuncher',
+    });
+    expect(spoken[1].rate).toBeLessThan(1.0);
+    spoken[1].onend?.();
+    await pZen;
   });
 });
 

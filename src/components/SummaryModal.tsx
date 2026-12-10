@@ -11,7 +11,7 @@ export interface SummaryModalProps {
 }
 
 function formatClockDuration(seconds: number): string {
-  const safe = Math.max(0, Math.round(seconds));
+  const safe = Number.isFinite(seconds) ? Math.max(0, Math.round(seconds)) : 0;
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
@@ -74,7 +74,10 @@ export function SummaryModal({
           <div className="scorecard-cell">
             <dt className="scorecard-label">Time Worked</dt>
             <dd className="scorecard-value tabular">
-              {formatClockDuration(scorecard.elapsedSeconds)}
+              {formatClockDuration(scorecard.elapsedSeconds)}{' '}
+              <span className="scorecard-sub">
+                / {formatClockDuration(scorecard.roundDurationSeconds)}
+              </span>
             </dd>
           </div>
           <div className="scorecard-cell">

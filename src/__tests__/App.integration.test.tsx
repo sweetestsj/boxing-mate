@@ -81,9 +81,12 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       'true',
     );
 
-    // Select 1m duration and verify persisted clock
-    fireEvent.click(screen.getByRole('button', { name: '1m' }));
+    // Select 1:00 duration preset and verify persisted clock
+    fireEvent.click(screen.getByRole('button', { name: '1:00' }));
     expect(screen.getByLabelText('Round timer')).toHaveTextContent('01:00');
+    expect(screen.getByLabelText('Selected round length')).toHaveTextContent(
+      '1:00',
+    );
     expect(
       JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) ?? '{}')
         .roundDurationSeconds,
@@ -434,9 +437,9 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(screen.getByLabelText('Server status')).toHaveTextContent(
-      'Server: LLM gemini · TTS local',
-    );
+    const voiceCard = screen.getByLabelText('Voice quality status');
+    expect(voiceCard).toHaveTextContent('HD Local Voice (Mac mini)');
+    expect(voiceCard).toHaveTextContent('Round Breakdown: AI Cornerman (Gemini)');
 
     fireEvent.click(screen.getByRole('tab', { name: 'Demo' }));
     fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
@@ -516,7 +519,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 
-  it('renders offline server status fallback, persists Voice Backend & Custom Endpoint settings, and unlocks + speaks on Test Voice', async () => {
+  it('renders plain-English voice quality status card, collapses Advanced Audio by default, persists Voice Engine Override & Custom Endpoint, and unlocks + speaks on Test Voice', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('Offline'));
     vi.stubGlobal('fetch', fetchMock);
 
@@ -539,11 +542,19 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    expect(screen.getByLabelText('Server status')).toHaveTextContent(
-      'Offline: Deterministic + Web Speech',
-    );
+    const statusCard = screen.getByLabelText('Voice quality status');
+    expect(statusCard).toHaveTextContent('Basic Phone Voice');
+    expect(statusCard).toHaveTextContent('Kokoro TTS');
 
-    const backendSelect = screen.getByLabelText('Voice Backend');
+    // Advanced Audio starts collapsed by default and opens on click
+    const advancedDetails = screen
+      .getByText('Advanced Audio')
+      .closest('details') as HTMLDetailsElement;
+    expect(advancedDetails.open).toBe(false);
+    fireEvent.click(screen.getByText('Advanced Audio'));
+    expect(advancedDetails.open).toBe(true);
+
+    const backendSelect = screen.getByLabelText('Voice Engine Override');
     expect(backendSelect).toHaveValue('auto');
 
     fireEvent.change(backendSelect, { target: { value: 'custom' } });
@@ -595,13 +606,13 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    // Default Auto + Default Male hides Custom TTS Endpoint
-    expect(screen.getByLabelText('Voice Backend')).toHaveValue('auto');
+    // Default Auto + Championship Hype hides Custom TTS Endpoint
+    expect(screen.getByLabelText('Voice Engine Override')).toHaveValue('auto');
     expect(
       screen.queryByLabelText('Custom TTS Endpoint'),
     ).not.toBeInTheDocument();
 
-    // Selecting Custom Voice while in Auto reveals Custom TTS Endpoint and routes Test Voice there
+    // Selecting Custom Voice while in Auto reveals Advanced Audio + Custom TTS Endpoint and routes Test Voice there
     fireEvent.change(screen.getByLabelText('Voice Coach'), {
       target: { value: 'custom' },
     });
@@ -616,18 +627,94 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     });
     expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
 
-    // Switching Voice Backend to Browser Only hides Custom TTS Endpoint even with Custom Voice selected and skips HTTP
-    fireEvent.change(screen.getByLabelText('Voice Backend'), {
+    // Switching Voice Engine Override to Browser Only hides Custom TTS Endpoint even with Custom Voice selected and skips HTTP
+    fireEvent.change(screen.getByLabelText('Voice Engine Override'), {
       target: { value: 'browser' },
     });
     expect(
       screen.queryByLabelText('Custom TTS Endpoint'),
     ).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Voice quality status')).toHaveTextContent(
+      'Basic Phone Voice (Browser Only)',
+    );
 
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
+  });
+
+  it('supports custom Min/Sec round timer selection, clamps into 0:10..10:00, lists all 7 personas, and reflects ElevenLabs/OpenAI HD voice status', async () => {
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/health') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            port: 5852,
+            llm: { configured: true, provider: 'openai' },
+            tts: { configured: true, provider: 'elevenlabs' },
+          }),
+        };
+      }
+      return { ok: false, status: 503, json: async () => ({}) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.getByLabelText('Voice quality status')).toHaveTextContent(
+      'HD Coach Voice (ElevenLabs)',
+    );
+    expect(screen.getByLabelText('Voice quality status')).toHaveTextContent(
+      'Round Breakdown: AI Cornerman (OpenAI)',
+    );
+
+    // All 7 personas present in Voice Coach dropdown
+    const personaSelect = screen.getByLabelText(
+      'Voice Coach',
+    ) as HTMLSelectElement;
+    expect(personaSelect.options).toHaveLength(7);
+    fireEvent.change(personaSelect, { target: { value: 'drill_sergeant' } });
+    expect(screen.getByText(/Relentless accountability/i)).toBeInTheDocument();
+    fireEvent.change(personaSelect, { target: { value: 'zen_counterpuncher' } });
+    expect(screen.getByText(/flow-state precision/i)).toBeInTheDocument();
+
+    // Custom Min/Sec picker sets 1:35 (95s) and updates HUD + SummaryModal
+    const minSelect = screen.getByLabelText('Round minutes');
+    const secSelect = screen.getByLabelText('Round seconds');
+    fireEvent.change(minSelect, { target: { value: '1' } });
+    fireEvent.change(secSelect, { target: { value: '35' } });
+    expect(screen.getByLabelText('Selected round length')).toHaveTextContent(
+      '1:35',
+    );
+    expect(screen.getByLabelText('Round timer')).toHaveTextContent('01:35');
+    expect(
+      JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) ?? '{}')
+        .roundDurationSeconds,
+    ).toBe(95);
+
+    // Clamps below 0:10 (0 min + 5 sec -> 0:10)
+    fireEvent.change(minSelect, { target: { value: '0' } });
+    fireEvent.change(secSelect, { target: { value: '5' } });
+    expect(screen.getByLabelText('Selected round length')).toHaveTextContent(
+      '0:10',
+    );
+    expect(screen.getByLabelText('Round timer')).toHaveTextContent('00:10');
+    expect(secSelect).toHaveValue('10');
+
+    // Clamps above 10:00 (10 min + 30 sec -> 10:00)
+    fireEvent.change(secSelect, { target: { value: '30' } });
+    fireEvent.change(minSelect, { target: { value: '10' } });
+    expect(screen.getByLabelText('Selected round length')).toHaveTextContent(
+      '10:00',
+    );
+    expect(screen.getByLabelText('Round timer')).toHaveTextContent('10:00');
+    expect(secSelect).toHaveValue('0');
   });
 });

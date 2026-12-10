@@ -13,22 +13,41 @@ afterEach(() => {
 });
 
 describe('VOICE_PERSONAS & formatCueForPersona', () => {
-  it('defines frozen presets for all 5 VoicePersonaIds', () => {
+  it('defines frozen presets with ttsInstructions and elevenLabsSettings for all 7 VoicePersonaIds', () => {
     expect(VOICE_PERSONA_LIST).toHaveLength(VOICE_PERSONA_IDS.length);
+    expect(VOICE_PERSONA_LIST).toHaveLength(7);
+    const names = new Set<string>();
     for (const id of VOICE_PERSONA_IDS) {
       const def = VOICE_PERSONAS[id];
       expect(def.id).toBe(id);
       expect(def.name.length).toBeGreaterThan(0);
+      names.add(def.name);
       expect(def.description.length).toBeGreaterThan(0);
       expect(def.pitch).toBeGreaterThan(0);
       expect(def.rate).toBeGreaterThan(0);
+      expect(def.ttsInstructions.trim().length).toBeGreaterThan(10);
+      expect(def.elevenLabsSettings.stability).toBeGreaterThan(0);
+      expect(def.elevenLabsSettings.stability).toBeLessThanOrEqual(1);
+      expect(def.elevenLabsSettings.similarityBoost).toBeGreaterThan(0);
+      expect(def.elevenLabsSettings.similarityBoost).toBeLessThanOrEqual(1);
+      expect(def.elevenLabsSettings.style).toBeGreaterThanOrEqual(0);
+      expect(def.elevenLabsSettings.style).toBeLessThanOrEqual(1);
+      expect(typeof def.elevenLabsSettings.useSpeakerBoost).toBe('boolean');
       expect(Object.isFrozen(def)).toBe(true);
+      expect(Object.isFrozen(def.elevenLabsSettings)).toBe(true);
     }
+    expect(names.size).toBe(7);
+    expect(VOICE_PERSONAS.default_male.name).toBe('Championship Hype');
+    expect(VOICE_PERSONAS.default_female.name).toBe('Iron Viper');
+    expect(VOICE_PERSONAS.old_school_cornerman.name).toBe('Philly Cornerman');
+    expect(VOICE_PERSONAS.calm_technician.name).toBe('Ring Professor');
+    expect(VOICE_PERSONAS.drill_sergeant.name).toBe('No-Mercy Drill');
+    expect(VOICE_PERSONAS.zen_counterpuncher.name).toBe('Flow Counterpuncher');
     expect(Object.isFrozen(VOICE_PERSONAS)).toBe(true);
     expect(Object.isFrozen(VOICE_PERSONA_LIST)).toBe(true);
   });
 
-  it('formats cues distinctly per persona and falls back to cue.text when unmapped', () => {
+  it('formats cues distinctly across all 7 personas and falls back to cue.text when unmapped', () => {
     const guardCue: CoachingCue = {
       id: 'g-1',
       category: 'guard',
@@ -41,11 +60,19 @@ describe('VOICE_PERSONAS & formatCueForPersona', () => {
     const oldSchool = formatCueForPersona(guardCue, 'old_school_cornerman');
     const technician = formatCueForPersona(guardCue, 'calm_technician');
     const female = formatCueForPersona(guardCue, 'default_female');
+    const drill = formatCueForPersona(guardCue, 'drill_sergeant');
+    const zen = formatCueForPersona(guardCue, 'zen_counterpuncher');
 
     expect(oldSchool).not.toBe(technician);
     expect(technician).not.toBe(female);
+    expect(drill).not.toBe(zen);
     expect(oldSchool.toLowerCase()).toContain('kid');
     expect(technician.toLowerCase()).toContain('cheekbone');
+
+    const renderedAll = new Set(
+      VOICE_PERSONA_IDS.map((id) => formatCueForPersona(guardCue, id)),
+    );
+    expect(renderedAll.size).toBe(VOICE_PERSONA_IDS.length);
 
     const unmappedCue: CoachingCue = {
       id: 'u-1',
@@ -72,13 +99,11 @@ describe('VOICE_PERSONAS & formatCueForPersona', () => {
         timestampMs: 3000,
         issueKey,
       };
-      const oldSchoolText = formatCueForPersona(cue, 'old_school_cornerman');
-      const techText = formatCueForPersona(cue, 'calm_technician');
-      const femaleText = formatCueForPersona(cue, 'default_female');
-      expect(oldSchoolText).not.toBe('Fallback text');
-      expect(techText).not.toBe('Fallback text');
-      expect(oldSchoolText).not.toBe(techText);
-      expect(femaleText).not.toBe(oldSchoolText);
+      const variants = new Set(
+        VOICE_PERSONA_IDS.map((id) => formatCueForPersona(cue, id)),
+      );
+      expect(variants.has('Fallback text')).toBe(false);
+      expect(variants.size).toBe(VOICE_PERSONA_IDS.length);
     }
   });
 });

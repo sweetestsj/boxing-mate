@@ -766,8 +766,22 @@ function buildSpokenScript(
 
   if (persona === 'default_female') {
     return (
-      `Corner time! ${outputClause} ${guardClause} ${secondClause} ` +
-      `Next round, ${drillClause}. Keep your poise.`
+      `Viper check! ${outputClause} ${guardClause} ${secondClause} ` +
+      `Next round, ${drillClause}. Strike sharp.`
+    );
+  }
+
+  if (persona === 'drill_sergeant') {
+    return (
+      `On the line! ${outputClause} ${guardClause} ${secondClause} ` +
+      `Next round, ${drillClause}. Move with purpose!`
+    );
+  }
+
+  if (persona === 'zen_counterpuncher') {
+    return (
+      `Breathe and reset. ${outputClause} ${guardClause} ${secondClause} ` +
+      `Next round, ${drillClause}. Stay loose.`
     );
   }
 
@@ -779,8 +793,8 @@ function buildSpokenScript(
   }
 
   return (
-    `Eyes on me! ${outputClause} ${guardClause} ${secondClause} ` +
-    `Next round, ${drillClause}. Back to work.`
+    `Eyes on me, champ! ${outputClause} ${guardClause} ${secondClause} ` +
+    `Next round, ${drillClause}. Take the fight.`
   );
 }
 

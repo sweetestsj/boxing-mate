@@ -93,6 +93,8 @@ export type VoicePersonaId =
   | 'default_female'
   | 'old_school_cornerman'
   | 'calm_technician'
+  | 'drill_sergeant'
+  | 'zen_counterpuncher'
   | 'custom';
 
 export const VOICE_PERSONA_IDS: readonly VoicePersonaId[] = Object.freeze([
@@ -100,6 +102,8 @@ export const VOICE_PERSONA_IDS: readonly VoicePersonaId[] = Object.freeze([
   'default_female',
   'old_school_cornerman',
   'calm_technician',
+  'drill_sergeant',
+  'zen_counterpuncher',
   'custom',
 ] as const);
 

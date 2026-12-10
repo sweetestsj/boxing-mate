@@ -21,16 +21,20 @@ export const DEFAULT_ELEVENLABS_PERSONA_VOICES: Readonly<
   default_female: 'EXAVITQu4vr4xnSDxMaL',
   old_school_cornerman: 'TxGEqnHWrfWFTfGW9XjX',
   calm_technician: 'ErXwobaYiN019PkySvjV',
+  drill_sergeant: 'VR6AewLTigWG4xSOukaG',
+  zen_counterpuncher: 'onwK4e9ZLuTAKqWW03F9',
   custom: '21m00Tcm4TlvDq8ikWAM',
 });
 
 export const DEFAULT_OPENAI_TTS_VOICES: Readonly<
   Record<VoicePersonaId, string>
 > = Object.freeze({
-  default_male: 'onyx',
-  default_female: 'nova',
-  old_school_cornerman: 'ash',
-  calm_technician: 'echo',
+  default_male: 'ash',
+  default_female: 'coral',
+  old_school_cornerman: 'onyx',
+  calm_technician: 'sage',
+  drill_sergeant: 'fable',
+  zen_counterpuncher: 'ballad',
   custom: 'alloy',
 });
 
@@ -429,6 +433,8 @@ function readElevenLabsPersonaVoices(
     ['default_female', 'ELEVENLABS_VOICE_ID_DEFAULT_FEMALE'],
     ['old_school_cornerman', 'ELEVENLABS_VOICE_ID_OLD_SCHOOL_CORNERMAN'],
     ['calm_technician', 'ELEVENLABS_VOICE_ID_CALM_TECHNICIAN'],
+    ['drill_sergeant', 'ELEVENLABS_VOICE_ID_DRILL_SERGEANT'],
+    ['zen_counterpuncher', 'ELEVENLABS_VOICE_ID_ZEN_COUNTERPUNCHER'],
     ['custom', 'ELEVENLABS_VOICE_ID_CUSTOM'],
   ];
 
