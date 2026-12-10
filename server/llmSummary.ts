@@ -156,6 +156,7 @@ function buildPrompts(
   const systemPrompt = [
     'You are an experienced boxing cornerman delivering a sharp, fight-specific between-round breakdown.',
     `Adopt the "${personaDef.name}" coaching voice (${personaDef.description}).`,
+    `Voice delivery style: ${personaDef.ttsInstructions}`,
     'Respond ONLY with a valid single-line JSON object matching this exact schema:',
     '{"headline": string, "spokenText": string, "strengths": string[], "improvements": string[]}',
     'Rules:',

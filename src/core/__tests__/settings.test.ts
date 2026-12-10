@@ -106,6 +106,21 @@ describe('migrateSettings', () => {
       ).toBe(customSeconds);
     }
 
+    // Supports all 7 voice personas including drill_sergeant and zen_counterpuncher
+    for (const persona of [
+      'default_male',
+      'default_female',
+      'old_school_cornerman',
+      'calm_technician',
+      'drill_sergeant',
+      'zen_counterpuncher',
+      'custom',
+    ] as const) {
+      expect(migrateSettings({ voicePersona: persona }).voicePersona).toBe(
+        persona,
+      );
+    }
+
     // Backwards-compatible v1 stored settings without voiceBackend default cleanly to 'auto'
     expect(
       migrateSettings({

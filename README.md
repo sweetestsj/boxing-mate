@@ -15,7 +15,11 @@ tailscale serve --bg 5852
 - Works out of the box even without a `.env` file (`env_file` is `required: false`).
 - Multi-stage `node:22-alpine` image runs as non-root `node` with zero runtime `node_modules`, built-in `/api/health` Docker `HEALTHCHECK`, and `restart: unless-stopped`.
 - Container listens on `HOST=0.0.0.0:5852` internally while publishing `127.0.0.1:5852:5852` on the Mac mini host so only localhost / Tailscale Serve can reach it.
-- **Local Mac mini TTS**: `docker-compose.yml` maps `host.docker.internal:host-gateway`. To reach a Kokoro/Piper/OpenAI-compatible TTS server running on the Mac mini host, set `LOCAL_TTS_URL=http://host.docker.internal:8880/v1/audio/speech` in `.env`.
+- **Free Unlimited Local Neural TTS (`kokoro` profile)**: Start the bundled Kokoro TTS container on `127.0.0.1:8880` alongside Boxing Mate for \$0 unlimited HD coaching voices (`Championship Hype`, `Iron Viper`, `Philly Cornerman`, `Ring Professor`, `No-Mercy Drill`, `Flow Counterpuncher`):
+  ```bash
+  docker compose --profile kokoro up -d
+  ```
+  Then set `LOCAL_TTS_URL=http://kokoro-tts:8880/v1/audio/speech` in `.env` (or `http://127.0.0.1:8880/v1/audio/speech` when running natively without Docker). Short live cues (`<= 160` chars) are also LRU-cached on the server to minimize latency and stretch ElevenLabs Free tier limits.
 
 ### Docker Compose Dev Mode (Option B Live Reload on Port `5852`)
 

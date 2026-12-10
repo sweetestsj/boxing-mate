@@ -12,6 +12,9 @@ import type {
   FetchLike,
   RoundTelemetry,
 } from '../../src/core/types.js';
+import {
+  VOICE_PERSONAS,
+} from '../../src/core/voice.js';
 import { createBoxingMateServer } from '../app.js';
 import {
   CANONICAL_PORT,
@@ -23,7 +26,11 @@ import {
   resolveTtsStatus,
 } from '../config.js';
 import {
+  MAX_CACHE_BYTES,
+  MAX_CACHE_ENTRIES,
   MAX_TTS_AUDIO_BYTES,
+  MAX_TTS_CACHE_TEXT_LENGTH,
+  TtsAudioCache,
   synthesizeServerSpeech,
   validateAudioContentType,
   type TtsFetchLike,
@@ -1235,9 +1242,18 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(JSON.parse(elCalls[0].body ?? '{}')).toEqual({
       text: 'Hands up, kid!',
       model_id: 'eleven_flash_v2_5',
+      voice_settings: {
+        stability: VOICE_PERSONAS.old_school_cornerman.elevenLabsSettings.stability,
+        similarity_boost:
+          VOICE_PERSONAS.old_school_cornerman.elevenLabsSettings.similarityBoost,
+        style: VOICE_PERSONAS.old_school_cornerman.elevenLabsSettings.style,
+        use_speaker_boost:
+          VOICE_PERSONAS.old_school_cornerman.elevenLabsSettings.useSpeakerBoost,
+      },
     });
+    expect(elRes.headers.get('x-tts-cache')).toBe('MISS');
 
-    // 2. OpenAI TTS
+    // 2. OpenAI TTS (expressive default voices + gpt-4o-mini-tts style instructions)
     const oaiCalls: Array<{ url: string; headers?: Record<string, string>; body?: string }> =
       [];
     const oaiFetch: TtsFetchLike = async (url, init) => {
@@ -1271,9 +1287,61 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(JSON.parse(oaiCalls[0].body ?? '{}')).toEqual({
       model: 'gpt-4o-mini-tts',
       input: 'Crisp jab-cross.',
-      voice: 'nova',
+      voice: 'coral',
       response_format: 'mp3',
+      instructions: VOICE_PERSONAS.default_female.ttsInstructions,
     });
+
+    // Verify all 7 expressive OpenAI persona voices and instructions
+    const expectedVoices = [
+      ['default_male', 'ash'],
+      ['old_school_cornerman', 'onyx'],
+      ['calm_technician', 'sage'],
+      ['drill_sergeant', 'fable'],
+      ['zen_counterpuncher', 'ballad'],
+      ['custom', 'alloy'],
+    ] as const;
+    for (const [persona, expectedVoice] of expectedVoices) {
+      const r = await fetch(`${oaiServer.baseUrl}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: `Cue for ${persona}`, persona }),
+      });
+      expect(r.status).toBe(200);
+      const sent = JSON.parse(
+        oaiCalls[oaiCalls.length - 1].body ?? '{}',
+      ) as Record<string, unknown>;
+      expect(sent.voice).toBe(expectedVoice);
+      expect(sent.instructions).toBe(VOICE_PERSONAS[persona].ttsInstructions);
+    }
+
+    // Legacy tts-1 model omits instructions field
+    const legacyModelCalls: string[] = [];
+    const legacyOaiServer = await startServer({
+      config: {
+        ttsProvider: 'openai',
+        openaiApiKey: 'sk-openai-legacy',
+        openaiTtsModel: 'tts-1',
+      },
+      ttsFetch: async (_url, init) => {
+        legacyModelCalls.push(init?.body ?? '{}');
+        return {
+          ok: true,
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg' },
+          arrayBuffer: async () => sampleBytes.buffer.slice(0),
+        };
+      },
+    });
+    const legacyRes = await fetch(`${legacyOaiServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Legacy check', persona: 'drill_sergeant' }),
+    });
+    expect(legacyRes.status).toBe(200);
+    expect(
+      JSON.parse(legacyModelCalls[0] ?? '{}').instructions,
+    ).toBeUndefined();
 
     // 3. Local Mac mini TTS
     const localCalls: Array<{ url: string; headers?: Record<string, string>; body?: string }> =
@@ -1311,10 +1379,128 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(JSON.parse(localCalls[0].body ?? '{}')).toEqual({
       model: 'kokoro',
       input: 'Keep moving off the line.',
-      voice: 'echo',
+      voice: 'sage',
       persona: 'calm_technician',
       response_format: 'mp3',
     });
+  });
+
+  it('caches short TTS cues (<=160 chars) with HIT/MISS/BYPASS headers and enforces bounded LRU entry & byte caps', async () => {
+    let upstreamCount = 0;
+    const cachedServer = await startServer({
+      config: {
+        ttsProvider: 'elevenlabs',
+        elevenLabsApiKey: 'el-cache-key',
+      },
+      ttsFetch: async (_url, init) => {
+        upstreamCount += 1;
+        const body = JSON.parse(init?.body ?? '{}') as { text?: string };
+        const buf = Buffer.from(`audio:${upstreamCount}:${body.text ?? ''}`);
+        return {
+          ok: true,
+          status: 200,
+          headers: { 'content-type': 'audio/mpeg' },
+          arrayBuffer: async () =>
+            buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+        };
+      },
+    });
+
+    // 1. Short cue (<=160 chars) -> MISS then HIT without second upstream call
+    const shortCue = 'Lead hand high! Protect that chin, champ!';
+    const rMiss = await fetch(`${cachedServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: shortCue, persona: 'default_male' }),
+    });
+    expect(rMiss.status).toBe(200);
+    expect(rMiss.headers.get('x-tts-cache')).toBe('MISS');
+    const firstBytes = Buffer.from(await rMiss.arrayBuffer());
+    expect(upstreamCount).toBe(1);
+
+    const rHit = await fetch(`${cachedServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: shortCue, persona: 'default_male' }),
+    });
+    expect(rHit.status).toBe(200);
+    expect(rHit.headers.get('x-tts-cache')).toBe('HIT');
+    expect(Buffer.from(await rHit.arrayBuffer())).toEqual(firstBytes);
+    expect(upstreamCount).toBe(1);
+
+    // Different persona misses independently
+    const rDiffPersona = await fetch(`${cachedServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: shortCue, persona: 'drill_sergeant' }),
+    });
+    expect(rDiffPersona.status).toBe(200);
+    expect(rDiffPersona.headers.get('x-tts-cache')).toBe('MISS');
+    expect(upstreamCount).toBe(2);
+
+    // 2. Long summary (>160 chars) -> BYPASS every time (never cached)
+    const longSummary = 'a'.repeat(MAX_TTS_CACHE_TEXT_LENGTH + 1);
+    const rBypass1 = await fetch(`${cachedServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: longSummary, persona: 'default_male' }),
+    });
+    expect(rBypass1.status).toBe(200);
+    expect(rBypass1.headers.get('x-tts-cache')).toBe('BYPASS');
+    expect(upstreamCount).toBe(3);
+
+    const rBypass2 = await fetch(`${cachedServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: longSummary, persona: 'default_male' }),
+    });
+    expect(rBypass2.status).toBe(200);
+    expect(rBypass2.headers.get('x-tts-cache')).toBe('BYPASS');
+    expect(upstreamCount).toBe(4);
+
+    // 3. Direct TtsAudioCache LRU eviction by entry count and total bytes
+    expect(MAX_CACHE_ENTRIES).toBe(128);
+    expect(MAX_CACHE_BYTES).toBe(16 * 1024 * 1024);
+
+    const smallEntryCache = new TtsAudioCache({ maxEntries: 2, maxBytes: 100 });
+    smallEntryCache.set('k1', {
+      audio: Buffer.alloc(10, 1),
+      contentType: 'audio/mpeg',
+      provider: 'openai',
+    });
+    smallEntryCache.set('k2', {
+      audio: Buffer.alloc(10, 2),
+      contentType: 'audio/mpeg',
+      provider: 'openai',
+    });
+    // Access k1 -> k2 becomes least-recently-used
+    expect(smallEntryCache.get('k1')).toBeDefined();
+    smallEntryCache.set('k3', {
+      audio: Buffer.alloc(10, 3),
+      contentType: 'audio/mpeg',
+      provider: 'openai',
+    });
+    expect(smallEntryCache.size).toBe(2);
+    expect(smallEntryCache.get('k1')).toBeDefined();
+    expect(smallEntryCache.get('k2')).toBeUndefined();
+    expect(smallEntryCache.get('k3')).toBeDefined();
+
+    // Byte-cap eviction
+    const byteCache = new TtsAudioCache({ maxEntries: 10, maxBytes: 25 });
+    byteCache.set('b1', {
+      audio: Buffer.alloc(15),
+      contentType: 'audio/mpeg',
+      provider: 'local',
+    });
+    byteCache.set('b2', {
+      audio: Buffer.alloc(15),
+      contentType: 'audio/mpeg',
+      provider: 'local',
+    });
+    expect(byteCache.size).toBe(1);
+    expect(byteCache.bytesUsed).toBe(15);
+    expect(byteCache.get('b1')).toBeUndefined();
+    expect(byteCache.get('b2')).toBeDefined();
   });
 
   it('validates /api/tts inputs, enforces 503/413/400/405/502/504, and caps upstream audio size', async () => {
@@ -1690,6 +1876,12 @@ describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', (
     );
     expect(webDevBlock).toContain('depends_on:');
     expect(webDevBlock).toContain('- boxing-mate-api-dev');
+
+    const kokoroBlock = extractComposeServiceBlock(compose, 'kokoro-tts');
+    expect(kokoroBlock).toContain('profiles:');
+    expect(kokoroBlock).toContain('- kokoro');
+    expect(kokoroBlock).toContain('ghcr.io/remsky/kokoro-fastapi-cpu:latest');
+    expect(kokoroBlock).toContain('"127.0.0.1:8880:8880"');
   });
 
   it('preserves vite.config.ts defaults and supports VITE_HOST / VITE_API_PROXY_TARGET overrides', async () => {

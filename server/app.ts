@@ -34,6 +34,7 @@ import {
   type ServerSummaryGenerator,
 } from './llmSummary.js';
 import {
+  TtsAudioCache,
   TtsTimeoutError,
   TtsUnconfiguredError,
   TtsUpstreamError,
@@ -51,6 +52,7 @@ export interface BoxingMateServerOptions {
   config?: Partial<ServerConfig>;
   fetch?: FetchLike;
   ttsFetch?: TtsFetchLike;
+  ttsCache?: TtsAudioCache;
   generateSummary?: ServerSummaryGenerator;
   synthesizeSpeech?: (input: TtsSynthesizeInput) => Promise<TtsSynthesisResult>;
 }
@@ -1111,10 +1113,12 @@ export function createBoxingMateServer(
     options?.generateSummary ??
     createServerSummaryGenerator(config, { fetch: options?.fetch });
 
+  const ttsCache = options?.ttsCache ?? new TtsAudioCache();
+
   const synthesizeSpeech =
     options?.synthesizeSpeech ??
     ((input: TtsSynthesizeInput) =>
-      synthesizeServerSpeech(input, config, options?.ttsFetch));
+      synthesizeServerSpeech(input, config, options?.ttsFetch, ttsCache));
 
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -1269,6 +1273,7 @@ export function createBoxingMateServer(
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff',
             'X-TTS-Provider': result.provider,
+            'X-TTS-Cache': result.cacheStatus ?? 'MISS',
           });
           res.end(result.audio);
         } catch (err) {

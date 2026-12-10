@@ -13,8 +13,11 @@ import {
   HttpLlmSummaryAdapter,
 } from './core/summary';
 import {
-  ROUND_DURATIONS_SECONDS,
+  MAX_ROUND_DURATION_SECONDS,
+  MIN_ROUND_DURATION_SECONDS,
+  ROUND_DURATION_PRESETS_SECONDS,
   VOICE_BACKENDS,
+  normalizeRoundDurationSeconds,
   type CoachingCue,
   type CornermanSummary,
   type PoseFrame,
@@ -27,6 +30,7 @@ import {
 } from './core/types';
 import {
   NoopVoiceAdapter,
+  VOICE_PERSONAS,
   VOICE_PERSONA_LIST,
   formatCueForPersona,
 } from './core/voice';
@@ -62,10 +66,20 @@ type ServerHealthState =
   | { online: false };
 
 const VOICE_BACKEND_LABELS: Readonly<Record<VoiceBackend, string>> = {
-  auto: 'Auto (Server -> Browser)',
-  browser: 'Browser Only',
-  custom: 'Custom Endpoint',
+  auto: 'Automatic — HD server voice with phone fallback',
+  browser: 'Phone Built-in Voice Only',
+  custom: 'Custom Voice Server URL',
 };
+
+const VOICE_BACKEND_DESCRIPTIONS: Readonly<Record<VoiceBackend, string>> = {
+  auto: 'Uses HD server coach voices when online, falling back seamlessly to your phone voice.',
+  browser:
+    'Skips server audio and uses only your phone or browser speech engine.',
+  custom: 'Sends coaching cues directly to your custom TTS server URL below.',
+};
+
+const MINUTE_OPTIONS = Array.from({ length: 11 }, (_, i) => i);
+const SECOND_STEP_OPTIONS = Array.from({ length: 12 }, (_, i) => i * 5);
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 
@@ -128,10 +142,125 @@ interface HudState {
 }
 
 function formatClock(totalSeconds: number): string {
-  const safe = Math.max(0, Math.ceil(totalSeconds));
+  const safe = Number.isFinite(totalSeconds)
+    ? Math.max(0, Math.ceil(totalSeconds))
+    : 0;
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+function formatShortDuration(totalSeconds: number): string {
+  const safe = Number.isFinite(totalSeconds)
+    ? Math.max(0, Math.round(totalSeconds))
+    : 0;
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+interface VoiceQualityStatus {
+  tier: 'hd' | 'custom' | 'basic' | 'muted';
+  title: string;
+  detail: string;
+  summaryLine: string;
+}
+
+function describeVoiceQuality(
+  settings: UserSettings,
+  serverHealth: ServerHealthState,
+): VoiceQualityStatus {
+  const summaryLine = serverHealth.online
+    ? serverHealth.llmProvider === 'gemini'
+      ? 'Round Breakdown: AI Cornerman (Gemini)'
+      : serverHealth.llmProvider === 'openai'
+        ? 'Round Breakdown: AI Cornerman (OpenAI)'
+        : serverHealth.llmProvider !== 'deterministic'
+          ? `Round Breakdown: AI Cornerman (${serverHealth.llmProvider})`
+          : 'Round Breakdown: Built-in Instant Coach'
+    : 'Round Breakdown: Built-in Instant Coach (Offline-ready)';
+
+  if (!settings.voiceEnabled) {
+    return {
+      tier: 'muted',
+      title: 'Voice Coaching Muted',
+      detail:
+        'Turn Voice On below whenever you want live coaching cues and spoken round breakdowns.',
+      summaryLine,
+    };
+  }
+
+  if (settings.voiceBackend === 'browser') {
+    return {
+      tier: 'basic',
+      title: 'Basic Phone Voice (Browser Only)',
+      detail:
+        'Using your device built-in speech voice. Switch to Automatic in Advanced Audio for HD server voices.',
+      summaryLine,
+    };
+  }
+
+  const usingCustomEndpoint =
+    settings.voiceBackend === 'custom' ||
+    (settings.voiceBackend === 'auto' && settings.voicePersona === 'custom');
+
+  if (usingCustomEndpoint) {
+    const validCustom =
+      sanitizeCustomVoiceEndpoint(settings.customVoiceEndpoint) !== '';
+    return validCustom
+      ? {
+          tier: 'custom',
+          title: 'Custom Voice Server Active',
+          detail:
+            'Streaming cues from your custom TTS endpoint with automatic phone fallback if unreachable.',
+          summaryLine,
+        }
+      : {
+          tier: 'basic',
+          title: 'Custom Voice URL Needed',
+          detail:
+            'Add a valid TTS endpoint URL in Advanced Audio, or choose another Voice Coach above.',
+          summaryLine,
+        };
+  }
+
+  if (serverHealth.online) {
+    if (serverHealth.ttsProvider === 'elevenlabs') {
+      return {
+        tier: 'hd',
+        title: 'HD Coach Voice (ElevenLabs)',
+        detail:
+          'Lifelike expressive ringside voices active (with automatic phone fallback offline).',
+        summaryLine,
+      };
+    }
+    if (serverHealth.ttsProvider === 'openai') {
+      return {
+        tier: 'hd',
+        title: 'HD Coach Voice (OpenAI)',
+        detail:
+          'Expressive neural coach voices active (with automatic phone fallback offline).',
+        summaryLine,
+      };
+    }
+    if (serverHealth.ttsProvider === 'local') {
+      return {
+        tier: 'hd',
+        title: 'HD Local Voice (Mac mini)',
+        detail:
+          'Private $0 neural voice active on your Mac mini (with phone fallback offline).',
+        summaryLine,
+      };
+    }
+  }
+
+  return {
+    tier: 'basic',
+    title: 'Basic Phone Voice',
+    detail:
+      'Add a free ElevenLabs key or local Kokoro TTS in .env for lifelike coach voices.',
+    summaryLine,
+  };
 }
 
 function defaultNow(): number {
@@ -188,6 +317,10 @@ export function App({
   const [serverHealth, setServerHealth] = useState<ServerHealthState>({
     online: false,
   });
+  const [advancedAudioOpen, setAdvancedAudioOpen] = useState<boolean>(
+    () =>
+      settings.voiceBackend !== 'auto' || settings.voicePersona === 'custom',
+  );
 
   const [summary, setSummary] = useState<CornermanSummary | null>(null);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
@@ -954,16 +1087,34 @@ export function App({
   };
 
   const handleDurationChange = (duration: RoundDurationSeconds) => {
+    const normalized = normalizeRoundDurationSeconds(
+      duration,
+      settings.roundDurationSeconds,
+    );
     updateSettings((prev) => ({
       ...prev,
-      roundDurationSeconds: duration,
+      roundDurationSeconds: normalized,
     }));
     if (hud.phase === 'idle') {
-      resetRoundState(duration);
+      resetRoundState(normalized);
     }
   };
 
+  const handleCustomDurationPartsChange = (mins: number, secs: number) => {
+    const safeMins = Number.isFinite(mins) ? Math.max(0, Math.min(10, mins)) : 0;
+    const safeSecs = Number.isFinite(secs) ? Math.max(0, Math.min(59, secs)) : 0;
+    const rawTotal = safeMins * 60 + safeSecs;
+    const clamped = Math.min(
+      MAX_ROUND_DURATION_SECONDS,
+      Math.max(MIN_ROUND_DURATION_SECONDS, Math.round(rawTotal)),
+    );
+    handleDurationChange(clamped);
+  };
+
   const handlePersonaChange = (persona: VoicePersonaId) => {
+    if (persona === 'custom') {
+      setAdvancedAudioOpen(true);
+    }
     updateSettings((prev) => ({
       ...prev,
       voicePersona: persona,
@@ -1044,6 +1195,21 @@ export function App({
     settings.customVoiceEndpoint.trim() !== '' &&
     sanitizeCustomVoiceEndpoint(settings.customVoiceEndpoint) === '';
 
+  const activePersonaDef = Object.prototype.hasOwnProperty.call(
+    VOICE_PERSONAS,
+    settings.voicePersona,
+  )
+    ? VOICE_PERSONAS[settings.voicePersona]
+    : VOICE_PERSONAS.default_male;
+
+  const voiceQuality = describeVoiceQuality(settings, serverHealth);
+
+  const currentDurationMinutes = Math.floor(settings.roundDurationSeconds / 60);
+  const currentDurationSeconds = settings.roundDurationSeconds % 60;
+  const secondOptions = SECOND_STEP_OPTIONS.includes(currentDurationSeconds)
+    ? SECOND_STEP_OPTIONS
+    : [...SECOND_STEP_OPTIONS, currentDurationSeconds].sort((a, b) => a - b);
+
   const isRoundRunning =
     hud.phase === 'countdown' ||
     hud.phase === 'active' ||
@@ -1056,10 +1222,7 @@ export function App({
           <h1 className="app-title">Boxing Mate</h1>
           <p className="app-subtitle">On-device real-time cornerman</p>
         </div>
-        <span className="persona-badge">
-          {VOICE_PERSONA_LIST.find((p) => p.id === settings.voicePersona)?.name ??
-            'Default Male'}
-        </span>
+        <span className="persona-badge">{activePersonaDef.name}</span>
       </header>
 
       <CameraStage
@@ -1116,116 +1279,206 @@ export function App({
         )}
 
         <div className="settings-section">
-          <div className="setting-row">
-            <span className="setting-label">Round Length</span>
-            <div className="segmented-group" role="group" aria-label="Round duration">
-              {ROUND_DURATIONS_SECONDS.map((seconds) => {
-                const mins = seconds / 60;
-                const selected = settings.roundDurationSeconds === seconds;
-                return (
-                  <button
-                    key={seconds}
-                    type="button"
-                    aria-pressed={selected}
-                    disabled={isRoundRunning}
-                    className={`segment-btn ${selected ? 'segment-btn-active' : ''}`}
-                    onClick={() => handleDurationChange(seconds)}
-                  >
-                    {mins}m
-                  </button>
-                );
-              })}
+          <div className="duration-block">
+            <div className="setting-row">
+              <span className="setting-label">
+                Round Length{' '}
+                <strong
+                  className="duration-badge tabular"
+                  aria-label="Selected round length"
+                >
+                  {formatShortDuration(settings.roundDurationSeconds)}
+                </strong>
+              </span>
+              <div
+                className="segmented-group"
+                role="group"
+                aria-label="Round duration"
+              >
+                {ROUND_DURATION_PRESETS_SECONDS.map((seconds) => {
+                  const selected = settings.roundDurationSeconds === seconds;
+                  return (
+                    <button
+                      key={seconds}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={isRoundRunning}
+                      className={`segment-btn ${selected ? 'segment-btn-active' : ''}`}
+                      onClick={() => handleDurationChange(seconds)}
+                    >
+                      {formatShortDuration(seconds)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="duration-pickers" aria-label="Custom round duration">
+              <label className="duration-picker-field">
+                <span className="duration-picker-label">Min (0–10)</span>
+                <select
+                  aria-label="Round minutes"
+                  className="select-input duration-select tabular"
+                  disabled={isRoundRunning}
+                  value={currentDurationMinutes}
+                  onChange={(event) =>
+                    handleCustomDurationPartsChange(
+                      Number(event.target.value),
+                      currentDurationSeconds,
+                    )
+                  }
+                >
+                  {MINUTE_OPTIONS.map((mins) => (
+                    <option key={mins} value={mins}>
+                      {mins}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="duration-colon" aria-hidden="true">
+                :
+              </span>
+              <label className="duration-picker-field">
+                <span className="duration-picker-label">Sec (00–55)</span>
+                <select
+                  aria-label="Round seconds"
+                  className="select-input duration-select tabular"
+                  disabled={isRoundRunning}
+                  value={currentDurationSeconds}
+                  onChange={(event) =>
+                    handleCustomDurationPartsChange(
+                      currentDurationMinutes,
+                      Number(event.target.value),
+                    )
+                  }
+                >
+                  {secondOptions.map((secs) => (
+                    <option key={secs} value={secs}>
+                      {secs.toString().padStart(2, '0')}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
           </div>
 
-          <div className="setting-row">
-            <label htmlFor="persona-select" className="setting-label">
-              Voice Coach
-            </label>
-            <select
-              id="persona-select"
-              className="select-input"
-              value={settings.voicePersona}
-              onChange={(event) =>
-                handlePersonaChange(event.target.value as VoicePersonaId)
-              }
-            >
-              {VOICE_PERSONA_LIST.map((persona) => (
-                <option key={persona.id} value={persona.id}>
-                  {persona.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="setting-row">
-            <label htmlFor="voice-backend-select" className="setting-label">
-              Voice Backend
-            </label>
-            <select
-              id="voice-backend-select"
-              className="select-input"
-              value={settings.voiceBackend}
-              onChange={(event) =>
-                updateSettings((prev) => ({
-                  ...prev,
-                  voiceBackend: event.target.value as VoiceBackend,
-                }))
-              }
-            >
-              {VOICE_BACKENDS.map((backend) => (
-                <option key={backend} value={backend}>
-                  {VOICE_BACKEND_LABELS[backend]}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {showCustomEndpointInput && (
-            <div className="setting-row setting-row-stack">
-              <label htmlFor="custom-endpoint-input" className="setting-label">
-                Custom TTS Endpoint
+          <div className="voice-coach-block">
+            <div className="setting-row">
+              <label htmlFor="persona-select" className="setting-label">
+                Voice Coach
               </label>
-              <input
-                id="custom-endpoint-input"
-                type="url"
-                className="text-input"
-                placeholder="https://tts.example.com/speak"
-                value={settings.customVoiceEndpoint}
-                onChange={(event) =>
-                  updateSettings((prev) => ({
-                    ...prev,
-                    customVoiceEndpoint: event.target.value,
-                  }))
-                }
-              />
-              {hasInvalidCustomEndpoint && (
-                <span className="input-hint-error" role="status">
-                  Use https://, http://, or a relative /api/tts path.
+              <div className="voice-coach-controls">
+                <select
+                  id="persona-select"
+                  className="select-input"
+                  value={settings.voicePersona}
+                  onChange={(event) =>
+                    handlePersonaChange(event.target.value as VoicePersonaId)
+                  }
+                >
+                  {VOICE_PERSONA_LIST.map((persona) => (
+                    <option key={persona.id} value={persona.id}>
+                      {persona.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-compact"
+                  disabled={!settings.voiceEnabled}
+                  onClick={handleTestVoice}
+                >
+                  Test Voice
+                </button>
+              </div>
+            </div>
+            <p className="persona-description">{activePersonaDef.description}</p>
+          </div>
+
+          <div
+            className={`voice-status-card voice-status-card-${voiceQuality.tier}`}
+            role="status"
+            aria-label="Voice quality status"
+          >
+            <div className="voice-status-title">{voiceQuality.title}</div>
+            <p className="voice-status-detail">{voiceQuality.detail}</p>
+            <p className="voice-status-summary">{voiceQuality.summaryLine}</p>
+          </div>
+
+          <details
+            className="advanced-audio-details"
+            open={advancedAudioOpen}
+          >
+            <summary
+              className="advanced-audio-summary"
+              onClick={(event) => {
+                event.preventDefault();
+                setAdvancedAudioOpen((prev) => !prev);
+              }}
+            >
+              Advanced Audio
+            </summary>
+            <div className="advanced-audio-body">
+              <div className="setting-row setting-row-stack">
+                <label htmlFor="voice-backend-select" className="setting-label">
+                  Voice Engine Override
+                </label>
+                <select
+                  id="voice-backend-select"
+                  className="select-input"
+                  value={settings.voiceBackend}
+                  onChange={(event) =>
+                    updateSettings((prev) => ({
+                      ...prev,
+                      voiceBackend: event.target.value as VoiceBackend,
+                    }))
+                  }
+                >
+                  {VOICE_BACKENDS.map((backend) => (
+                    <option key={backend} value={backend}>
+                      {VOICE_BACKEND_LABELS[backend]}
+                    </option>
+                  ))}
+                </select>
+                <span className="setting-help">
+                  {VOICE_BACKEND_DESCRIPTIONS[settings.voiceBackend]}
                 </span>
+              </div>
+
+              {showCustomEndpointInput && (
+                <div className="setting-row setting-row-stack">
+                  <label
+                    htmlFor="custom-endpoint-input"
+                    className="setting-label"
+                  >
+                    Custom TTS Endpoint
+                  </label>
+                  <input
+                    id="custom-endpoint-input"
+                    type="url"
+                    className="text-input"
+                    placeholder="https://tts.example.com/speak"
+                    value={settings.customVoiceEndpoint}
+                    onChange={(event) =>
+                      updateSettings((prev) => ({
+                        ...prev,
+                        customVoiceEndpoint: event.target.value,
+                      }))
+                    }
+                  />
+                  <span className="setting-help">
+                    Optional HTTPS or /api/tts endpoint for your own cloned or
+                    self-hosted voice server.
+                  </span>
+                  {hasInvalidCustomEndpoint && (
+                    <span className="input-hint-error" role="status">
+                      Use https://, http://, or a relative /api/tts path.
+                    </span>
+                  )}
+                </div>
               )}
             </div>
-          )}
-
-          <div className="setting-row server-status-row">
-            <span
-              className="server-status-text"
-              role="status"
-              aria-label="Server status"
-            >
-              {serverHealth.online
-                ? `Server: LLM ${serverHealth.llmProvider} · TTS ${serverHealth.ttsProvider}`
-                : 'Offline: Deterministic + Web Speech'}
-            </span>
-            <button
-              type="button"
-              className="btn btn-secondary btn-compact"
-              disabled={!settings.voiceEnabled}
-              onClick={handleTestVoice}
-            >
-              Test Voice
-            </button>
-          </div>
+          </details>
 
           <div className="toggles-grid">
             <button

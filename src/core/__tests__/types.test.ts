@@ -46,6 +46,8 @@ describe('core domain constants', () => {
       'default_female',
       'old_school_cornerman',
       'calm_technician',
+      'drill_sergeant',
+      'zen_counterpuncher',
       'custom',
     ]);
     expect(Object.isFrozen(POSE_LANDMARK)).toBe(true);

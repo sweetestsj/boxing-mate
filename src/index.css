@@ -545,6 +545,148 @@ body,
   line-height: 1.35;
 }
 
+.duration-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.duration-badge {
+  color: var(--text-primary);
+  margin-left: 0.25rem;
+}
+
+.duration-pickers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: end;
+  gap: 0.5rem;
+}
+
+.duration-picker-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.duration-picker-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.duration-select {
+  min-height: 48px;
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.duration-colon {
+  font-size: 1.25rem;
+  font-weight: 800;
+  color: var(--text-muted);
+  padding-bottom: 0.65rem;
+}
+
+.voice-coach-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.voice-coach-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.voice-coach-controls .select-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.persona-description {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.voice-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.65rem;
+  background-color: var(--bg-root);
+  border: 1px solid var(--border-subtle);
+}
+
+.voice-status-card-hd {
+  border-color: rgba(16, 185, 129, 0.5);
+}
+
+.voice-status-card-custom {
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.voice-status-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.voice-status-detail {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.38;
+  color: var(--text-muted);
+}
+
+.voice-status-summary {
+  margin: 0.1rem 0 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.advanced-audio-details {
+  border-radius: 0.65rem;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-root);
+  padding: 0.45rem 0.65rem;
+}
+
+.advanced-audio-summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.advanced-audio-details[open] .advanced-audio-summary {
+  color: var(--text-primary);
+  margin-bottom: 0.5rem;
+}
+
+.advanced-audio-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.setting-help {
+  font-size: 0.74rem;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
 .input-hint-error {
   font-size: 0.74rem;
   color: #fca5a5;

@@ -56,7 +56,59 @@ function defaultCreateUtterance(text: string): SpeechUtteranceLike | null {
   ) as unknown as SpeechUtteranceLike;
 }
 
-function selectVoiceForPersona(
+const FEMALE_VOICE_RE =
+  /\b(female|samantha|victoria|karen|zira|aria|jenny|fiona|moira|ava|allison|susan|serena|tessa|kate|libby|sonia|natasha|michelle|emma|olivia)\b/i;
+const MALE_VOICE_RE =
+  /\b(male|daniel|alex|david|mark|guy|george|arthur|thomas|ryan|andrew|christopher|eric|brian|oliver|evan|lee|aaron|fred|jorge|nathan)\b/i;
+const NATURAL_NEURAL_RE = /\b(natural|neural)\b/i;
+const GOOGLE_VOICE_RE = /\bgoogle\b/i;
+const ENHANCED_QUALITY_RE = /\b(enhanced|premium|siri)\b/i;
+const ROBOTIC_VOICE_RE = /\b(compact|espeak|festival)\b/i;
+
+function scoreVoiceForPersona(
+  voice: SpeechVoiceLike,
+  preferredGender: 'male' | 'female' | 'neutral',
+): number {
+  let score = 0;
+  const name = voice.name;
+
+  if (NATURAL_NEURAL_RE.test(name)) {
+    score += 50;
+  } else if (GOOGLE_VOICE_RE.test(name)) {
+    score += 40;
+  } else if (ENHANCED_QUALITY_RE.test(name)) {
+    score += 35;
+  }
+
+  if (ROBOTIC_VOICE_RE.test(name)) {
+    score -= 15;
+  }
+
+  const isFemale = FEMALE_VOICE_RE.test(name);
+  const isMale = MALE_VOICE_RE.test(name);
+
+  if (preferredGender === 'female') {
+    if (isFemale) {
+      score += 60;
+    } else if (isMale) {
+      score -= 40;
+    }
+  } else if (preferredGender === 'male') {
+    if (isMale) {
+      score += 60;
+    } else if (isFemale) {
+      score -= 40;
+    }
+  }
+
+  if (voice.default) {
+    score += 5;
+  }
+
+  return score;
+}
+
+export function selectVoiceForPersona(
   voices: SpeechVoiceLike[],
   persona: VoicePersonaId,
 ): SpeechVoiceLike | null {
@@ -75,25 +127,19 @@ function selectVoiceForPersona(
     ? VOICE_PERSONAS[persona].preferredGender
     : 'neutral';
 
-  if (preferredGender === 'female') {
-    const match = pool.find((v) =>
-      /female|samantha|victoria|karen|zira|aria|jenny|fiona|moira/i.test(
-        v.name,
-      ),
-    );
-    if (match) {
-      return match;
-    }
-  } else if (preferredGender === 'male') {
-    const match = pool.find((v) =>
-      /male|daniel|alex|david|mark|guy|george|arthur|thomas/i.test(v.name),
-    );
-    if (match) {
-      return match;
+  let best = pool[0];
+  let bestScore = scoreVoiceForPersona(pool[0], preferredGender);
+
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i];
+    const score = scoreVoiceForPersona(candidate, preferredGender);
+    if (score > bestScore) {
+      best = candidate;
+      bestScore = score;
     }
   }
 
-  return pool.find((v) => v.default) ?? pool[0];
+  return best;
 }
 
 /**
