@@ -13,6 +13,7 @@ const MAX_SPOKEN_TEXT_LENGTH = 1500;
 const MAX_BULLET_LENGTH = 400;
 const MAX_STRENGTHS = 3;
 const MAX_IMPROVEMENTS = 2;
+const MAX_KEY_MOMENTS = 6;
 
 export interface CreateServerSummaryGeneratorOptions {
   fetch?: FetchLike;
@@ -197,7 +198,9 @@ function buildPrompts(
       headMovementVariance: telemetry.headMovementVariance,
       postComboHeadMovementPercent: telemetry.postComboHeadMovementPercent ?? 0,
     },
-    keyMoments: telemetry.keyMoments ?? [],
+    keyMoments: Array.isArray(telemetry.keyMoments)
+      ? telemetry.keyMoments.slice(0, MAX_KEY_MOMENTS)
+      : [],
   };
 
   return {

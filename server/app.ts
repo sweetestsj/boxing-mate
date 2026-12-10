@@ -115,7 +115,7 @@ const CUE_PRIORITIES: ReadonlySet<CuePriority> = new Set([
 ]);
 
 const MAX_EVENT_ITEMS = 5000;
-const MAX_KEY_MOMENTS = 20;
+const MAX_KEY_MOMENTS = 6;
 const MAX_KEY_MOMENT_DETAIL_LENGTH = 300;
 const MAX_TIMESTAMP_MS = 1e15;
 const MAX_ELAPSED_SECONDS = 86_400;

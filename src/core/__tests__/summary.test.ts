@@ -528,4 +528,134 @@ describe('HttpLlmSummaryAdapter', () => {
     expect(summary.improvements.join(' ')).not.toContain('NaN');
     expect(summary.strengths.join(' ')).not.toContain('Infinity');
   });
+
+  it('never emits "0% ... single shots" on legacy telemetry omitting combo fields and sanitizes invalid roundDurationSeconds in scorecard', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+
+    // Repro 1: Legacy telemetry with totalPunches: 90, punchEvents: [], no comboCount/singleShotRatio
+    const legacy = makeTelemetry({
+      totalPunches: 90,
+      leftPunches: 50,
+      rightPunches: 40,
+      punchEvents: [],
+      guardDisciplinePercent: 95,
+      guardDropCount: 0,
+      leftGuardDropCount: 0,
+      rightGuardDropCount: 0,
+      lullCount: 0,
+      headMovementRating: 'high',
+    });
+    const legacySummary = await adapter.generateSummary({
+      telemetry: legacy,
+      persona: 'default_male',
+    });
+    expect(legacySummary.improvements.join(' ')).not.toContain('0%');
+    expect(legacySummary.improvements.join(' ').toLowerCase()).not.toContain(
+      'single shots',
+    );
+    expect(legacySummary.spokenText.toLowerCase()).not.toContain(
+      '0 percent single shots',
+    );
+
+    // Explicit comboCount: 0 with singleShotRatio: 0 also never formats "0% ... single shots"
+    const zeroComboSummary = await adapter.generateSummary({
+      telemetry: {
+        ...legacy,
+        comboCount: 0,
+        singleShotRatio: 0,
+      },
+      persona: 'default_male',
+    });
+    expect(zeroComboSummary.improvements.join(' ')).not.toContain('0%');
+
+    // Repro 2: NaN, Infinity, -50, and 1e308 roundDurationSeconds sanitize cleanly in scorecard
+    for (const [badDuration, expectedDuration] of [
+      [NaN, 180],
+      [Infinity, 180],
+      [-50, 10],
+      [1e308, 600],
+    ] as const) {
+      const sanitized = await adapter.generateSummary({
+        telemetry: makeTelemetry({ roundDurationSeconds: badDuration }),
+        persona: 'calm_technician',
+      });
+      expect(sanitized.scorecard.roundDurationSeconds).toBe(expectedDuration);
+      expect(
+        Number.isFinite(sanitized.scorecard.roundDurationSeconds),
+      ).toBe(true);
+      const parsed = JSON.parse(JSON.stringify(sanitized)) as typeof sanitized;
+      expect(parsed.scorecard.roundDurationSeconds).toBe(expectedDuration);
+    }
+  });
+
+  it('attributes guardDropsWhilePunching accurately without blaming idle-only hands and uses singular grammar for 1 time / 1 drop', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+
+    // Repro 3a: 3 idle left drops + 1 right drop while punching -> must NOT blame left hand or cite 3 times
+    const mixedDrops = makeTelemetry({
+      guardDisciplinePercent: 80,
+      guardDropCount: 4,
+      leftGuardDropCount: 3,
+      rightGuardDropCount: 1,
+      guardDropsWhilePunching: 1,
+      guardDropsIdle: 3,
+      dominantGuardDropSide: 'left',
+      postComboHeadMovementPercent: 75,
+      headMovementRating: 'high',
+    });
+    const mixedSummary = await adapter.generateSummary({
+      telemetry: mixedDrops,
+      persona: 'old_school_cornerman',
+    });
+    expect(mixedSummary.spokenText.toLowerCase()).not.toContain(
+      'left hand dropped 3',
+    );
+    expect(mixedSummary.spokenText).toContain('dropped 1 time');
+    expect(mixedSummary.spokenText).not.toContain('1 times');
+    expect(mixedSummary.improvements[0].toLowerCase()).not.toContain(
+      'left hand dropped 3',
+    );
+    expect(mixedSummary.improvements[0]).toContain('1 time');
+    expect(mixedSummary.improvements[0]).not.toContain('1 times');
+
+    // When keyMoments explicitly identifies right hand dropping while throwing left -> attributes right hand (1 time)
+    const withMoment = await adapter.generateSummary({
+      telemetry: {
+        ...mixedDrops,
+        keyMoments: [
+          {
+            timestampSec: 18,
+            type: 'guard_habit',
+            detail: 'Right hand dropped while throwing left (1x)',
+          },
+        ],
+      },
+      persona: 'old_school_cornerman',
+    });
+    expect(withMoment.spokenText.toLowerCase()).toContain(
+      'right hand dropped 1 time',
+    );
+    expect(withMoment.improvements[0].toLowerCase()).toContain(
+      'right hand dropped 1 time',
+    );
+
+    // Repro 3b: Singular grammar for 1 idle guard drop ("1 left drop.")
+    const singleIdleDrop = makeTelemetry({
+      guardDisciplinePercent: 84,
+      guardDropCount: 1,
+      leftGuardDropCount: 1,
+      rightGuardDropCount: 0,
+      guardDropsWhilePunching: 0,
+      guardDropsIdle: 1,
+      dominantGuardDropSide: 'left',
+    });
+    const singleIdleSummary = await adapter.generateSummary({
+      telemetry: singleIdleDrop,
+      persona: 'default_male',
+    });
+    expect(singleIdleSummary.spokenText).toContain('1 left drop.');
+    expect(singleIdleSummary.spokenText).not.toContain('1 left drops');
+    expect(singleIdleSummary.improvements[0]).toContain('1 time');
+    expect(singleIdleSummary.improvements[0]).not.toContain('1 times');
+  });
 });

@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BoxingAnalyzer } from '../../src/core/analyzer.js';
 import type {
   CornermanSummary,
   FetchLike,
@@ -966,6 +967,14 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
         ...makeTelemetry(),
         keyMoments: [{ timestampSec: 5, type: 'flurry', detail: 'bad\u0000' }],
       },
+      {
+        ...makeTelemetry(),
+        keyMoments: Array.from({ length: 7 }, (_, i) => ({
+          timestampSec: i + 1,
+          type: 'flurry',
+          detail: `Flurry ${i + 1}`,
+        })),
+      },
     ]) {
       const resBadEnriched = await fetch(`${baseUrl}/api/summary`, {
         method: 'POST',
@@ -977,6 +986,58 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       });
       expect(resBadEnriched.status).toBe(400);
     }
+
+    // Exactly 6 keyMoments passes validation (matches core 6-moment cap)
+    const resSixMoments = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: {
+          ...makeTelemetry(),
+          keyMoments: Array.from({ length: 6 }, (_, i) => ({
+            timestampSec: i + 1,
+            type: 'flurry',
+            detail: `Flurry ${i + 1}`,
+          })),
+        },
+      }),
+    });
+    expect(resSixMoments.status).toBe(200);
+
+    // Real ultra-short BoxingAnalyzer telemetry (16ms round with 1 punch) is accepted with 200
+    const shortAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 10 });
+    const makeShortLandmarks = (extended: boolean) => {
+      const lms = Array.from({ length: 33 }, () => ({
+        x: 0.5,
+        y: 0.4,
+        z: 0,
+        visibility: 1,
+      }));
+      lms[0] = { x: 0.5, y: 0.28, z: -0.05, visibility: 1 };
+      lms[11] = { x: 0.625, y: 0.4, z: 0, visibility: 1 };
+      lms[12] = { x: 0.375, y: 0.4, z: 0, visibility: 1 };
+      lms[13] = extended
+        ? { x: 0.78, y: 0.36, z: -0.08, visibility: 1 }
+        : { x: 0.64, y: 0.51, z: -0.04, visibility: 1 };
+      lms[14] = { x: 0.36, y: 0.51, z: -0.04, visibility: 1 };
+      lms[15] = extended
+        ? { x: 0.94, y: 0.32, z: -0.15, visibility: 1 }
+        : { x: 0.56, y: 0.32, z: -0.09, visibility: 1 };
+      lms[16] = { x: 0.44, y: 0.32, z: -0.09, visibility: 1 };
+      return lms;
+    };
+    shortAnalyzer.processFrame({ timestampMs: 0, landmarks: makeShortLandmarks(false) });
+    shortAnalyzer.processFrame({ timestampMs: 16, landmarks: makeShortLandmarks(true) });
+    const shortRes = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: shortAnalyzer.getTelemetry(16),
+      }),
+    });
+    expect(shortRes.status).toBe(200);
 
     // Unsupported method
     const res405 = await fetch(`${baseUrl}/api/summary`, { method: 'GET' });

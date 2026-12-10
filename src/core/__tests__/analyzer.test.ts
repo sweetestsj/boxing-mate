@@ -755,4 +755,70 @@ describe('BoxingAnalyzer', () => {
       );
     }
   });
+
+  it('clamps ultra-short-round PPM metrics <= 10000, deduplicates single late punching guard_habit moment, and preserves completed post-combo exchanges across notifyPause()', () => {
+    // Repro 4a: 1 punch at t=16ms must clamp finishPacePpm/punchesPerMinute <= 10_000
+    const shortAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 10 });
+    shortAnalyzer.processFrame(makeGuardFrame(0));
+    shortAnalyzer.processFrame(extendLeftJab(16));
+    const shortTelemetry = shortAnalyzer.getTelemetry(16);
+    expect(shortTelemetry.totalPunches).toBe(1);
+    expect(shortTelemetry.punchesPerMinute).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.earlyHalfPpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.lateHalfPpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.openingPacePpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.midPacePpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.finishPacePpm).toBeLessThanOrEqual(10_000);
+
+    // Repro 4b: single late-round punching guard drop emits only ONE guard_habit moment
+    const singleLateDropAnalyzer = new BoxingAnalyzer({
+      roundDurationSeconds: 10,
+      guardDropDebounceMs: 450,
+    });
+    for (let t = 0; t <= 7000; t += 1000) {
+      singleLateDropAnalyzer.processFrame(makeGuardFrame(t));
+    }
+    singleLateDropAnalyzer.processFrame(makeGuardFrame(7800));
+    singleLateDropAnalyzer.processFrame(extendLeftJab(7900));
+    const rightDrop = (ts: number) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.RIGHT_WRIST]: { x: 0.38, y: 0.58, z: 0, visibility: 1 },
+      });
+    singleLateDropAnalyzer.processFrame(rightDrop(7950));
+    singleLateDropAnalyzer.processFrame(rightDrop(8500));
+    singleLateDropAnalyzer.processFrame(makeGuardFrame(9000));
+    singleLateDropAnalyzer.processFrame(makeGuardFrame(10_000));
+
+    const singleLateTelemetry = singleLateDropAnalyzer.getTelemetry(10_000);
+    const guardHabitMoments = (singleLateTelemetry.keyMoments ?? []).filter(
+      (m) => m.type === 'guard_habit',
+    );
+    expect(guardHabitMoments).toHaveLength(1);
+    expect(guardHabitMoments[0].detail).toContain('while throwing left');
+
+    // Repro 4c: notifyPause() after >=800ms static post-punch wait must NOT drop the static exchange
+    const pauseAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 30 });
+    pauseAnalyzer.processFrame(makeGuardFrame(0));
+    // Exchange 1 at t=1000 -> slips head within 400ms (moved: true)
+    pauseAnalyzer.processFrame(makeGuardFrame(900));
+    pauseAnalyzer.processFrame(extendLeftJab(1000));
+    pauseAnalyzer.processFrame(makeGuardFrame(1150));
+    pauseAnalyzer.processFrame(
+      makeGuardFrame(1400, {
+        [POSE_LANDMARK.NOSE]: { x: 0.545, y: 0.28, z: -0.05, visibility: 1 },
+      }),
+    );
+    pauseAnalyzer.processFrame(makeGuardFrame(1700));
+
+    // Exchange 2 at t=2600 -> stays static on center line through t=3500 (900ms >= 800ms), then notifyPause()
+    pauseAnalyzer.processFrame(makeGuardFrame(2500));
+    pauseAnalyzer.processFrame(extendRightCross(2600));
+    pauseAnalyzer.processFrame(makeGuardFrame(2800));
+    pauseAnalyzer.processFrame(makeGuardFrame(3100));
+    pauseAnalyzer.processFrame(makeGuardFrame(3500));
+    pauseAnalyzer.notifyPause();
+
+    const pauseTelemetry = pauseAnalyzer.getTelemetry();
+    expect(pauseTelemetry.postComboHeadMovementPercent).toBe(50);
+  });
 });

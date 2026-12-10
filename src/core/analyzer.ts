@@ -25,6 +25,7 @@ export const GUARD_DROP_PUNCHING_WINDOW_MS = 650;
 export const POST_COMBO_HEAD_WINDOW_MS = 800;
 export const SINGLE_SHOT_CUE_STREAK = 4;
 export const MAX_KEY_MOMENTS = 6;
+export const MAX_TELEMETRY_PPM = 10_000;
 
 const MIN_EFFECTIVE_ELAPSED_MS = 1;
 const MIN_SHOULDER_WIDTH = 0.03;
@@ -218,6 +219,14 @@ function roundMetric(value: number, decimals = 1): number {
   return Number.isFinite(rounded) ? rounded : 0;
 }
 
+function clampPpm(value: number): number {
+  const rounded = roundMetric(value, 1);
+  if (rounded <= 0) {
+    return 0;
+  }
+  return Math.min(MAX_TELEMETRY_PPM, rounded);
+}
+
 /**
  * Pure, deterministic, DOM-free boxing pose heuristics engine.
  * Processes timestamped MediaPipe 33-landmark `PoseFrame`s to extract punch volume,
@@ -320,7 +329,16 @@ export class BoxingAnalyzer {
     clearTransientArmTracking(this.rightArm);
     this.headSamples = [];
     if (this.currentExchange) {
-      this.currentExchange.gapInterrupted = true;
+      if (
+        this.currentExchange.movedAfterLastPunch ||
+        this.activeElapsedMs - this.currentExchange.endActiveMs >=
+          POST_COMBO_HEAD_WINDOW_MS
+      ) {
+        this.finalizeExchange(this.currentExchange, this.activeElapsedMs);
+        this.currentExchange = null;
+      } else {
+        this.currentExchange.gapInterrupted = true;
+      }
     }
   }
 
@@ -436,7 +454,13 @@ export class BoxingAnalyzer {
       clearTransientArmTracking(this.rightArm);
       this.headSamples = [];
       if (this.currentExchange) {
-        this.currentExchange.gapInterrupted = true;
+        if (
+          !this.currentExchange.movedAfterLastPunch &&
+          this.activeElapsedMs - this.currentExchange.endActiveMs <
+            POST_COMBO_HEAD_WINDOW_MS
+        ) {
+          this.currentExchange.gapInterrupted = true;
+        }
         this.finalizeExchange(this.currentExchange, this.activeElapsedMs);
         this.currentExchange = null;
       }
@@ -1026,7 +1050,7 @@ export class BoxingAnalyzer {
       : 0;
     const totalPunches = this.leftPunches + this.rightPunches;
     const punchesPerMinute = hasMeasurableElapsed
-      ? roundMetric((totalPunches * 60_000) / rawElapsedMs, 1)
+      ? clampPpm((totalPunches * 60_000) / rawElapsedMs)
       : 0;
 
     let earlyHalfPpm = 0;
@@ -1049,8 +1073,8 @@ export class BoxingAnalyzer {
       }
       const halfMinutes = rawElapsedMs / 120_000;
       if (halfMinutes > 0 && Number.isFinite(halfMinutes)) {
-        earlyHalfPpm = roundMetric(earlyCount / halfMinutes, 1);
-        lateHalfPpm = roundMetric(lateCount / halfMinutes, 1);
+        earlyHalfPpm = clampPpm(earlyCount / halfMinutes);
+        lateHalfPpm = clampPpm(lateCount / halfMinutes);
         if (earlyHalfPpm > 0 && lateHalfPpm < earlyHalfPpm) {
           paceDropOffPercent = roundMetric(
             ((earlyHalfPpm - lateHalfPpm) / earlyHalfPpm) * 100,
@@ -1075,9 +1099,9 @@ export class BoxingAnalyzer {
       }
       const thirdMinutes = rawElapsedMs / 180_000;
       if (thirdMinutes > 0 && Number.isFinite(thirdMinutes)) {
-        openingPacePpm = roundMetric(openingCount / thirdMinutes, 1);
-        midPacePpm = roundMetric(midCount / thirdMinutes, 1);
-        finishPacePpm = roundMetric(finishCount / thirdMinutes, 1);
+        openingPacePpm = clampPpm(openingCount / thirdMinutes);
+        midPacePpm = clampPpm(midCount / thirdMinutes);
+        finishPacePpm = clampPpm(finishCount / thirdMinutes);
       }
     }
 
@@ -1335,14 +1359,19 @@ export class BoxingAnalyzer {
       }
     }
 
-    // 3. Guard habits
+    // 3. Guard habits (deduplicate by timestampSec so a single late-round punching drop is never reported twice)
+    let primaryGuardTimestampSec: number | null = null;
     if (input.guardDropsWhilePunching > 0) {
       const firstPunchDrop = this.guardDropRecords.find((d) => d.whilePunching);
       if (firstPunchDrop) {
         const droppedHand = firstPunchDrop.side === 'left' ? 'Left' : 'Right';
         const throwingHand = firstPunchDrop.side === 'left' ? 'right' : 'left';
+        primaryGuardTimestampSec = roundMetric(
+          firstPunchDrop.activeOffsetMs / 1000,
+          1,
+        );
         primary.push({
-          timestampSec: roundMetric(firstPunchDrop.activeOffsetMs / 1000, 1),
+          timestampSec: primaryGuardTimestampSec,
           type: 'guard_habit',
           detail: `${droppedHand} hand dropped while throwing ${throwingHand} (${input.guardDropsWhilePunching}x)`,
         });
@@ -1353,26 +1382,29 @@ export class BoxingAnalyzer {
           b.durationMs - a.durationMs || a.activeOffsetMs - b.activeOffsetMs,
       )[0];
       const handLabel = longestDrop.side === 'left' ? 'Left' : 'Right';
+      primaryGuardTimestampSec = roundMetric(
+        longestDrop.activeOffsetMs / 1000,
+        1,
+      );
       primary.push({
-        timestampSec: roundMetric(longestDrop.activeOffsetMs / 1000, 1),
+        timestampSec: primaryGuardTimestampSec,
         type: 'guard_habit',
         detail: `${handLabel} guard drifted low for ${roundMetric(longestDrop.durationMs / 1000, 1)}s`,
       });
     }
 
     if (input.hasMeasurableElapsed && input.lateRoundGuardDrops > 0) {
-      const firstLate = this.guardDropRecords.find(
-        (d) => d.activeOffsetMs >= input.lateRoundThresholdMs,
+      const firstDistinctLate = this.guardDropRecords.find(
+        (d) =>
+          d.activeOffsetMs >= input.lateRoundThresholdMs &&
+          roundMetric(d.activeOffsetMs / 1000, 1) !== primaryGuardTimestampSec,
       );
-      if (firstLate) {
-        const moment: RoundKeyMoment = {
-          timestampSec: roundMetric(firstLate.activeOffsetMs / 1000, 1),
+      if (firstDistinctLate) {
+        secondary.push({
+          timestampSec: roundMetric(firstDistinctLate.activeOffsetMs / 1000, 1),
           type: 'guard_habit',
-          detail: `Late-round ${firstLate.side} guard fade (${input.lateRoundGuardDrops} ${input.lateRoundGuardDrops === 1 ? 'drop' : 'drops'} in final 30%)`,
-        };
-        if (input.guardDropsWhilePunching > 0 || this.guardDropRecords.length > 1) {
-          secondary.push(moment);
-        }
+          detail: `Late-round ${firstDistinctLate.side} guard fade (${input.lateRoundGuardDrops} ${input.lateRoundGuardDrops === 1 ? 'drop' : 'drops'} in final 30%)`,
+        });
       }
     }
 
