@@ -43,12 +43,42 @@ export interface PoseFrame {
 }
 
 /**
- * Supported boxing round durations in seconds (1, 2, or 3 minutes).
+ * Minimum and maximum supported boxing round durations in seconds (10s to 10m).
  */
-export type RoundDurationSeconds = 60 | 120 | 180;
+export const MIN_ROUND_DURATION_SECONDS = 10;
+export const MAX_ROUND_DURATION_SECONDS = 600;
 
-export const ROUND_DURATIONS_SECONDS: readonly RoundDurationSeconds[] =
+/**
+ * Supported boxing round duration in seconds (integer in 10..600).
+ */
+export type RoundDurationSeconds = number;
+
+export const ROUND_DURATION_PRESETS_SECONDS: readonly RoundDurationSeconds[] =
   Object.freeze([60, 120, 180] as const);
+
+/**
+ * Backwards-compatible alias for standard 1, 2, and 3 minute presets.
+ */
+export const ROUND_DURATIONS_SECONDS: readonly RoundDurationSeconds[] =
+  ROUND_DURATION_PRESETS_SECONDS;
+
+/**
+ * Normalizes an arbitrary duration candidate into a valid integer in [10, 600],
+ * rejecting NaN, Infinity, and non-numeric inputs back to `fallback`.
+ */
+export function normalizeRoundDurationSeconds(
+  candidate: unknown,
+  fallback: RoundDurationSeconds = 180,
+): RoundDurationSeconds {
+  if (typeof candidate !== 'number' || !Number.isFinite(candidate)) {
+    return fallback;
+  }
+  const rounded = Math.round(candidate);
+  return Math.min(
+    MAX_ROUND_DURATION_SECONDS,
+    Math.max(MIN_ROUND_DURATION_SECONDS, rounded),
+  );
+}
 
 /**
  * Deterministic round timer state machine phases.
@@ -139,6 +169,21 @@ export interface GuardDropEvent {
 
 export type HeadMovementRating = 'low' | 'moderate' | 'high';
 
+export type DominantGuardDropSide = 'left' | 'right' | 'both' | 'none';
+
+export type RoundKeyMomentType =
+  | 'flurry'
+  | 'lull'
+  | 'guard_habit'
+  | 'strong_finish'
+  | 'static_head';
+
+export interface RoundKeyMoment {
+  timestampSec: number;
+  type: RoundKeyMomentType;
+  detail: string;
+}
+
 /**
  * Aggregated round telemetry captured during Loop 1 (real-time frame processing)
  * and consumed by Loop 2 (end-of-round cornerman summary).
@@ -164,6 +209,19 @@ export interface RoundTelemetry {
   headMovementVariance: number;
   headMovementRating: HeadMovementRating;
   cuesDelivered: CoachingCue[];
+  comboCount?: number;
+  longestCombo?: number;
+  singleShotRatio?: number;
+  avgComboLength?: number;
+  guardDropsWhilePunching?: number;
+  guardDropsIdle?: number;
+  dominantGuardDropSide?: DominantGuardDropSide;
+  lateRoundGuardDrops?: number;
+  openingPacePpm?: number;
+  midPacePpm?: number;
+  finishPacePpm?: number;
+  postComboHeadMovementPercent?: number;
+  keyMoments?: RoundKeyMoment[];
 }
 
 export interface RoundScorecard {

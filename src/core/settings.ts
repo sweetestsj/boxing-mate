@@ -1,7 +1,7 @@
 import {
-  ROUND_DURATIONS_SECONDS,
   VOICE_BACKENDS,
   VOICE_PERSONA_IDS,
+  normalizeRoundDurationSeconds,
   type RoundDurationSeconds,
   type VoiceBackend,
   type VoicePersonaId,
@@ -68,12 +68,8 @@ function safeGetOwn(record: Record<string, unknown>, key: string): unknown {
   }
 }
 
-function isValidRoundDuration(value: unknown): value is RoundDurationSeconds {
-  return (
-    typeof value === 'number' &&
-    Number.isFinite(value) &&
-    (ROUND_DURATIONS_SECONDS as readonly number[]).includes(value)
-  );
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
 }
 
 function isValidVoicePersona(value: unknown): value is VoicePersonaId {
@@ -155,8 +151,11 @@ function sanitizeBoolean(value: unknown, fallback: boolean): boolean {
 
 function resolveRoundDuration(record: Record<string, unknown>): RoundDurationSeconds {
   const rawDuration = safeGetOwn(record, 'roundDurationSeconds');
-  if (isValidRoundDuration(rawDuration)) {
-    return rawDuration;
+  if (isFiniteNumber(rawDuration)) {
+    return normalizeRoundDurationSeconds(
+      rawDuration,
+      DEFAULT_SETTINGS.roundDurationSeconds,
+    );
   }
 
   const rawVersion = safeGetOwn(record, 'version');
@@ -170,7 +169,7 @@ function resolveRoundDuration(record: Record<string, unknown>): RoundDurationSec
       Number.isFinite(legacyMinutes) &&
       (legacyMinutes === 1 || legacyMinutes === 2 || legacyMinutes === 3)
     ) {
-      return (legacyMinutes * 60) as RoundDurationSeconds;
+      return legacyMinutes * 60;
     }
   }
 

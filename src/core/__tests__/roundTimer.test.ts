@@ -273,9 +273,24 @@ describe('RoundTimer', () => {
     expect(timer.getSnapshot().elapsedActiveMs).toBe(2000);
   });
 
-  it('ignores invalid state transitions and supports reset with optional duration change', () => {
-    const timer = new RoundTimer(90 as never); // falls back to 180
-    expect(timer.getSnapshot().durationSeconds).toBe(180);
+  it('clamps/rounds numeric durations, rejects non-finite durations, ignores invalid state transitions, and supports reset', () => {
+    const fallbackTimer = new RoundTimer('90' as never); // falls back to 180
+    expect(fallbackTimer.getSnapshot().durationSeconds).toBe(180);
+
+    const nanTimer = new RoundTimer({ durationSeconds: NaN });
+    expect(nanTimer.getSnapshot().durationSeconds).toBe(180);
+
+    const clampedLow = new RoundTimer(4);
+    expect(clampedLow.getSnapshot().durationSeconds).toBe(10);
+
+    const clampedHigh = new RoundTimer(900);
+    expect(clampedHigh.getSnapshot().durationSeconds).toBe(600);
+
+    const rounded = new RoundTimer(44.6);
+    expect(rounded.getSnapshot().durationSeconds).toBe(45);
+
+    const timer = new RoundTimer(90);
+    expect(timer.getSnapshot().durationSeconds).toBe(90);
 
     expect(timer.pause(0)).toEqual([]);
     expect(timer.resume(0)).toEqual([]);
@@ -291,6 +306,9 @@ describe('RoundTimer', () => {
     expect(timer.start(3100)).toEqual([]);
     expect(timer.resume(3100)).toEqual([]);
 
+    timer.reset(NaN);
+    expect(timer.getSnapshot().durationSeconds).toBe(90);
+
     timer.reset(60);
     expect(timer.getSnapshot()).toMatchObject({
       phase: 'idle',
@@ -300,6 +318,80 @@ describe('RoundTimer', () => {
     });
     expect(timer.start(10)).toEqual([
       { type: 'countdown_tick', secondsLeft: 3, timestampMs: 10 },
+    ]);
+  });
+
+  it('fires warning_30s only when duration > 30s and warning_10s only when duration > 10s across 10s..600s rounds', () => {
+    // 10s round: zero warnings (no bogus immediate warning_10s at 0ms!)
+    const tenSec = new RoundTimer({ durationSeconds: 10, countdownMs: 0 });
+    expect(tenSec.start(0)).toEqual([
+      { type: 'round_start', durationSeconds: 10, timestampMs: 0 },
+    ]);
+    expect(tenSec.tick(1)).toEqual([]);
+    expect(tenSec.tick(5_000)).toEqual([]);
+    expect(tenSec.tick(9_999)).toEqual([]);
+    expect(tenSec.tick(10_000)).toEqual([
+      {
+        type: 'round_end',
+        durationSeconds: 10,
+        elapsedActiveMs: 10_000,
+        endedEarly: false,
+        timestampMs: 10_000,
+      },
+    ]);
+
+    // 15s round: no warning_30s, fires warning_10s at 5s elapsed (10s remaining)
+    const fifteenSec = new RoundTimer({ durationSeconds: 15, countdownMs: 0 });
+    fifteenSec.start(0);
+    expect(fifteenSec.tick(4_999)).toEqual([]);
+    expect(fifteenSec.tick(5_000)).toEqual([
+      { type: 'warning_10s', remainingSeconds: 10, timestampMs: 5_000 },
+    ]);
+    expect(fifteenSec.tick(15_000)).toEqual([
+      {
+        type: 'round_end',
+        durationSeconds: 15,
+        elapsedActiveMs: 15_000,
+        endedEarly: false,
+        timestampMs: 15_000,
+      },
+    ]);
+
+    // 30s round: no warning_30s, fires warning_10s at 20s elapsed
+    const thirtySec = new RoundTimer({ durationSeconds: 30, countdownMs: 0 });
+    thirtySec.start(0);
+    expect(thirtySec.tick(10_000)).toEqual([]);
+    expect(thirtySec.tick(20_000)).toEqual([
+      { type: 'warning_10s', remainingSeconds: 10, timestampMs: 20_000 },
+    ]);
+
+    // 31s round: fires warning_30s at 1s elapsed and warning_10s at 21s elapsed
+    const thirtyOneSec = new RoundTimer({ durationSeconds: 31, countdownMs: 0 });
+    thirtyOneSec.start(0);
+    expect(thirtyOneSec.tick(1_000)).toEqual([
+      { type: 'warning_30s', remainingSeconds: 30, timestampMs: 1_000 },
+    ]);
+    expect(thirtyOneSec.tick(21_000)).toEqual([
+      { type: 'warning_10s', remainingSeconds: 10, timestampMs: 21_000 },
+    ]);
+
+    // 600s (10m) max round: fires warnings at 570s and 590s and ends at 600s
+    const tenMin = new RoundTimer({ durationSeconds: 600, countdownMs: 0 });
+    tenMin.start(0);
+    expect(tenMin.tick(570_000)).toEqual([
+      { type: 'warning_30s', remainingSeconds: 30, timestampMs: 570_000 },
+    ]);
+    expect(tenMin.tick(590_000)).toEqual([
+      { type: 'warning_10s', remainingSeconds: 10, timestampMs: 590_000 },
+    ]);
+    expect(tenMin.tick(600_000)).toEqual([
+      {
+        type: 'round_end',
+        durationSeconds: 600,
+        elapsedActiveMs: 600_000,
+        endedEarly: false,
+        timestampMs: 600_000,
+      },
     ]);
   });
 

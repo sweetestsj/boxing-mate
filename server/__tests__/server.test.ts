@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BoxingAnalyzer } from '../../src/core/analyzer.js';
 import type {
   CornermanSummary,
   FetchLike,
@@ -437,7 +438,25 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       fetch: fakeFetch,
     });
 
-    const telemetry = makeTelemetry();
+    const telemetry = makeTelemetry({
+      roundDurationSeconds: 45,
+      comboCount: 4,
+      longestCombo: 3,
+      singleShotRatio: 0.25,
+      avgComboLength: 2.5,
+      guardDropsWhilePunching: 2,
+      guardDropsIdle: 0,
+      dominantGuardDropSide: 'right',
+      lateRoundGuardDrops: 1,
+      openingPacePpm: 36,
+      midPacePpm: 28,
+      finishPacePpm: 40,
+      postComboHeadMovementPercent: 75,
+      keyMoments: [
+        { timestampSec: 12.5, type: 'flurry', detail: '3-punch flurry (2L/1R)' },
+        { timestampSec: 34, type: 'guard_habit', detail: 'Right hand dropped while throwing left (2x)' },
+      ],
+    });
     const res = await fetch(`${baseUrl}/api/summary`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -455,11 +474,31 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       'gemini-secret-header-only',
     );
 
+    const sentPayload = JSON.parse(calls[0].body ?? '{}') as {
+      systemInstruction?: { parts?: Array<{ text?: string }> };
+      contents?: Array<{ parts?: Array<{ text?: string }> }>;
+    };
+    const systemText = sentPayload.systemInstruction?.parts?.[0]?.text ?? '';
+    expect(systemText).toContain('NEVER use generic filler or clichés');
+    expect(systemText).toContain('keyMoments');
+    expect(systemText).toContain('counter risk');
+
+    const userText = sentPayload.contents?.[0]?.parts?.[0]?.text ?? '{}';
+    const parsedUserPayload = JSON.parse(userText) as Record<string, unknown>;
+    expect(parsedUserPayload.rhythmAndCombos).toEqual({
+      comboCount: 4,
+      longestCombo: 3,
+      avgComboLength: 2.5,
+      singleShotRatio: 0.25,
+    });
+    expect(parsedUserPayload.keyMoments).toHaveLength(2);
+
     const summary = (await res.json()) as CornermanSummary;
     expect(summary.source).toBe('llm');
     expect(summary.persona).toBe('old_school_cornerman');
     expect(summary.headline).toBe('Sharp Tempo & Tight Guard');
     // Scorecard remains authoritatively derived from telemetry
+    expect(summary.scorecard.roundDurationSeconds).toBe(45);
     expect(summary.scorecard.totalPunches).toBe(90);
     expect(summary.scorecard.leftPunches).toBe(50);
     expect(summary.scorecard.rightPunches).toBe(40);
@@ -706,16 +745,31 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     });
     expect(resBadPersona.status).toBe(400);
 
-    // Invalid roundDurationSeconds
-    const resBadDuration = await fetch(`${baseUrl}/api/summary`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        persona: 'default_male',
-        telemetry: { ...makeTelemetry(), roundDurationSeconds: 45 },
-      }),
-    });
-    expect(resBadDuration.status).toBe(400);
+    // Valid custom roundDurationSeconds in integer 10..600 -> 200
+    for (const validDuration of [10, 45, 600]) {
+      const resValidDuration = await fetch(`${baseUrl}/api/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: { ...makeTelemetry(), roundDurationSeconds: validDuration },
+        }),
+      });
+      expect(resValidDuration.status).toBe(200);
+    }
+
+    // Invalid roundDurationSeconds (out of 10..600 or non-integer) -> 400
+    for (const badDuration of [9, 601, 180.5, -60, '60', null]) {
+      const resBadDuration = await fetch(`${baseUrl}/api/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: { ...makeTelemetry(), roundDurationSeconds: badDuration },
+        }),
+      });
+      expect(resBadDuration.status).toBe(400);
+    }
 
     // Invalid numeric telemetry field
     const resBadMetric = await fetch(`${baseUrl}/api/summary`, {
@@ -835,7 +889,7 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       expect(resBadEvents.status).toBe(400);
     }
 
-    // Valid event arrays (including guardDropEvents side: 'both' and negative paceDropOffPercent within -1000..1000) -> 200
+    // Valid event arrays and enriched optional telemetry + keyMoments -> 200
     const validWithEvents = await fetch(`${baseUrl}/api/summary`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -843,6 +897,7 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
         persona: 'default_male',
         telemetry: {
           ...makeTelemetry(),
+          roundDurationSeconds: 90,
           paceDropOffPercent: -15,
           punchEvents: [{ timestampMs: 1000, side: 'left', peakVelocity: 2.5 }],
           guardDropEvents: [{ timestampMs: 2500, side: 'both', durationMs: 600 }],
@@ -857,10 +912,132 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
               bypassGlobalCooldown: false,
             },
           ],
+          comboCount: 3,
+          longestCombo: 4,
+          singleShotRatio: 0.25,
+          avgComboLength: 3,
+          guardDropsWhilePunching: 1,
+          guardDropsIdle: 1,
+          dominantGuardDropSide: 'both',
+          lateRoundGuardDrops: 1,
+          openingPacePpm: 30,
+          midPacePpm: 28,
+          finishPacePpm: 36,
+          postComboHeadMovementPercent: 65,
+          keyMoments: [
+            {
+              timestampSec: 10.5,
+              type: 'flurry',
+              detail: '4-punch flurry (2L/2R)',
+            },
+            {
+              timestampSec: 60,
+              type: 'strong_finish',
+              detail: 'Strong final third at 36 PPM',
+            },
+          ],
         },
       }),
     });
     expect(validWithEvents.status).toBe(200);
+
+    // Invalid / out-of-range enriched telemetry fields and malformed keyMoments -> 400
+    for (const badEnriched of [
+      { ...makeTelemetry(), comboCount: -1 },
+      { ...makeTelemetry(), singleShotRatio: 1.2 },
+      { ...makeTelemetry(), singleShotRatio: -0.1 },
+      { ...makeTelemetry(), postComboHeadMovementPercent: 105 },
+      { ...makeTelemetry(), openingPacePpm: 10_001 },
+      { ...makeTelemetry(), guardDropsWhilePunching: 100_001 },
+      { ...makeTelemetry(), dominantGuardDropSide: 'center' },
+      { ...makeTelemetry(), keyMoments: 'not-an-array' },
+      {
+        ...makeTelemetry(),
+        keyMoments: [{ timestampSec: -1, type: 'flurry', detail: 'bad' }],
+      },
+      {
+        ...makeTelemetry(),
+        keyMoments: [{ timestampSec: 5, type: 'invalid_type', detail: 'bad' }],
+      },
+      {
+        ...makeTelemetry(),
+        keyMoments: [{ timestampSec: 5, type: 'flurry', detail: '   ' }],
+      },
+      {
+        ...makeTelemetry(),
+        keyMoments: [{ timestampSec: 5, type: 'flurry', detail: 'bad\u0000' }],
+      },
+      {
+        ...makeTelemetry(),
+        keyMoments: Array.from({ length: 7 }, (_, i) => ({
+          timestampSec: i + 1,
+          type: 'flurry',
+          detail: `Flurry ${i + 1}`,
+        })),
+      },
+    ]) {
+      const resBadEnriched = await fetch(`${baseUrl}/api/summary`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: badEnriched,
+        }),
+      });
+      expect(resBadEnriched.status).toBe(400);
+    }
+
+    // Exactly 6 keyMoments passes validation (matches core 6-moment cap)
+    const resSixMoments = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: {
+          ...makeTelemetry(),
+          keyMoments: Array.from({ length: 6 }, (_, i) => ({
+            timestampSec: i + 1,
+            type: 'flurry',
+            detail: `Flurry ${i + 1}`,
+          })),
+        },
+      }),
+    });
+    expect(resSixMoments.status).toBe(200);
+
+    // Real ultra-short BoxingAnalyzer telemetry (16ms round with 1 punch) is accepted with 200
+    const shortAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 10 });
+    const makeShortLandmarks = (extended: boolean) => {
+      const lms = Array.from({ length: 33 }, () => ({
+        x: 0.5,
+        y: 0.4,
+        z: 0,
+        visibility: 1,
+      }));
+      lms[0] = { x: 0.5, y: 0.28, z: -0.05, visibility: 1 };
+      lms[11] = { x: 0.625, y: 0.4, z: 0, visibility: 1 };
+      lms[12] = { x: 0.375, y: 0.4, z: 0, visibility: 1 };
+      lms[13] = extended
+        ? { x: 0.78, y: 0.36, z: -0.08, visibility: 1 }
+        : { x: 0.64, y: 0.51, z: -0.04, visibility: 1 };
+      lms[14] = { x: 0.36, y: 0.51, z: -0.04, visibility: 1 };
+      lms[15] = extended
+        ? { x: 0.94, y: 0.32, z: -0.15, visibility: 1 }
+        : { x: 0.56, y: 0.32, z: -0.09, visibility: 1 };
+      lms[16] = { x: 0.44, y: 0.32, z: -0.09, visibility: 1 };
+      return lms;
+    };
+    shortAnalyzer.processFrame({ timestampMs: 0, landmarks: makeShortLandmarks(false) });
+    shortAnalyzer.processFrame({ timestampMs: 16, landmarks: makeShortLandmarks(true) });
+    const shortRes = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: shortAnalyzer.getTelemetry(16),
+      }),
+    });
+    expect(shortRes.status).toBe(200);
 
     // Unsupported method
     const res405 = await fetch(`${baseUrl}/api/summary`, { method: 'GET' });

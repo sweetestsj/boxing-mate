@@ -277,9 +277,16 @@ describe('BoxingAnalyzer', () => {
     expect(telemetry.earlyHalfPpm).toBe(0);
     expect(telemetry.lateHalfPpm).toBe(0);
     expect(telemetry.paceDropOffPercent).toBe(0);
+    expect(telemetry.openingPacePpm).toBe(0);
+    expect(telemetry.midPacePpm).toBe(0);
+    expect(telemetry.finishPacePpm).toBe(0);
+    expect(telemetry.lateRoundGuardDrops).toBe(0);
     expect(Number.isFinite(telemetry.punchesPerMinute)).toBe(true);
     expect(Number.isFinite(telemetry.earlyHalfPpm)).toBe(true);
     expect(Number.isFinite(telemetry.lateHalfPpm)).toBe(true);
+    expect(Number.isFinite(telemetry.openingPacePpm)).toBe(true);
+    expect(Number.isFinite(telemetry.midPacePpm)).toBe(true);
+    expect(Number.isFinite(telemetry.finishPacePpm)).toBe(true);
   });
 
   it('debounces sustained non-punching guard drops (~450ms) and ignores transient dips or punching arms', () => {
@@ -482,6 +489,336 @@ describe('BoxingAnalyzer', () => {
       guardDisciplinePercent: 100,
       lullCount: 0,
       cuesDelivered: [],
+      comboCount: 0,
+      longestCombo: 0,
+      singleShotRatio: 0,
+      avgComboLength: 0,
+      guardDropsWhilePunching: 0,
+      guardDropsIdle: 0,
+      dominantGuardDropSide: 'none',
+      lateRoundGuardDrops: 0,
+      openingPacePpm: 0,
+      midPacePpm: 0,
+      finishPacePpm: 0,
+      postComboHeadMovementPercent: 0,
+      keyMoments: [],
     });
+  });
+
+  it('detects combinations (<=900ms), single-shot streaks, pause boundaries, and single_shots cue', () => {
+    // 1. Combo of 3 punches at 1000, 1400, 1900 (gaps 400ms & 500ms <= 900ms),
+    //    then gap of 901ms to punch at 2801 + punch at 3201 (combo of 2),
+    //    then isolated single shot at 5000.
+    const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    const throwLeft = (t: number) => {
+      analyzer.processFrame(makeGuardFrame(t - 100));
+      analyzer.processFrame(extendLeftJab(t));
+      analyzer.processFrame(makeGuardFrame(t + 150));
+    };
+    const throwRight = (t: number) => {
+      analyzer.processFrame(makeGuardFrame(t - 100));
+      analyzer.processFrame(extendRightCross(t));
+      analyzer.processFrame(makeGuardFrame(t + 150));
+    };
+
+    analyzer.processFrame(makeGuardFrame(0));
+    // 3-punch combo: 1000, 1400, 1900 (note 1900-1400=500ms <= 900)
+    throwLeft(1000);
+    throwRight(1400);
+    throwLeft(1900);
+
+    // 901ms gap after 1900 -> 2801 starts new 2-punch combo (2801, 3201)
+    throwRight(2801);
+    throwLeft(3201);
+
+    // Isolated single shot at 5000
+    throwLeft(5000);
+
+    const tCombo = analyzer.getTelemetry(6000);
+    expect(tCombo.totalPunches).toBe(6);
+    expect(tCombo.comboCount).toBe(2);
+    expect(tCombo.longestCombo).toBe(3);
+    expect(tCombo.avgComboLength).toBe(2.5);
+    expect(tCombo.singleShotRatio).toBe(0.167); // 1 / 6
+    expect(
+      tCombo.keyMoments?.some(
+        (m) => m.type === 'flurry' && m.timestampSec === 1 && m.detail.includes('3-punch flurry'),
+      ),
+    ).toBe(true);
+
+    // 2. Pause / maxFrameGapMs break prevents merging pre-pause and post-pause punches into a combo
+    const gapAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 45 });
+    gapAnalyzer.processFrame(makeGuardFrame(0));
+    gapAnalyzer.processFrame(makeGuardFrame(900));
+    gapAnalyzer.processFrame(extendLeftJab(1000));
+    gapAnalyzer.processFrame(makeGuardFrame(1200));
+    gapAnalyzer.notifyPause();
+    gapAnalyzer.processFrame(makeGuardFrame(20_000)); // active time stays 1200ms
+    gapAnalyzer.processFrame(makeGuardFrame(20_300));
+    gapAnalyzer.processFrame(extendRightCross(20_400)); // active time 1600ms (400ms active diff, but paused!)
+    gapAnalyzer.processFrame(makeGuardFrame(20_600));
+
+    const gapTelemetry = gapAnalyzer.getTelemetry();
+    expect(gapTelemetry.totalPunches).toBe(2);
+    expect(gapTelemetry.comboCount).toBe(0);
+    expect(gapTelemetry.longestCombo).toBe(1);
+    expect(gapTelemetry.singleShotRatio).toBe(1);
+
+    // 3. Single-shot streak (4+ consecutive single shots) emits 'single_shots' cue, cleared by a combo
+    const singleAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    singleAnalyzer.processFrame(makeGuardFrame(0));
+    const singleTimestamps = [1000, 2200, 3400, 4600];
+    for (const ts of singleTimestamps) {
+      singleAnalyzer.processFrame(makeGuardFrame(ts - 100));
+      singleAnalyzer.processFrame(extendLeftJab(ts));
+      singleAnalyzer.processFrame(makeGuardFrame(ts + 150));
+    }
+    // Wait > 900ms after 4th single shot without lull (4600 + 1000 = 5600)
+    singleAnalyzer.processFrame(makeGuardFrame(5200));
+    const singleCueFrame = singleAnalyzer.processFrame(makeGuardFrame(5600));
+    expect(
+      singleCueFrame.some(
+        (c) => c.category === 'lull' && c.issueKey === 'single_shots',
+      ),
+    ).toBe(true);
+
+    // Throwing a 2-punch combo resets the single-shot streak
+    singleAnalyzer.processFrame(makeGuardFrame(6000));
+    singleAnalyzer.processFrame(extendLeftJab(6100));
+    singleAnalyzer.processFrame(makeGuardFrame(6250));
+    singleAnalyzer.processFrame(extendRightCross(6450));
+    singleAnalyzer.processFrame(makeGuardFrame(6600));
+    const afterComboCues = singleAnalyzer.processFrame(makeGuardFrame(7600));
+    expect(afterComboCues.some((c) => c.issueKey === 'single_shots')).toBe(false);
+  });
+
+  it('classifies guard drops while punching vs idle, dominant side, late-round drops, and emits guard_drop_punching cue', () => {
+    const analyzer = new BoxingAnalyzer({
+      roundDurationSeconds: 30,
+      guardDropDebounceMs: 450,
+    });
+    analyzer.processFrame(makeGuardFrame(0));
+    analyzer.processFrame(makeGuardFrame(900));
+
+    // Left jab at 1000 while right hand drops at 1100 (within 650ms) and stays down >= 450ms
+    const jabWithRightDrop = makeGuardFrame(1000, {
+      [POSE_LANDMARK.LEFT_ELBOW]: { x: 0.78, y: 0.36, z: -0.08, visibility: 1 },
+      [POSE_LANDMARK.LEFT_WRIST]: { x: 0.94, y: 0.32, z: -0.15, visibility: 1 },
+    });
+    analyzer.processFrame(jabWithRightDrop);
+
+    const rightDropFrame = (ts: number) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.RIGHT_WRIST]: { x: 0.38, y: 0.58, z: 0, visibility: 1 },
+      });
+    analyzer.processFrame(rightDropFrame(1100));
+    analyzer.processFrame(rightDropFrame(1400));
+    const punchDropCues = analyzer.processFrame(rightDropFrame(1600));
+    expect(
+      punchDropCues.some(
+        (c) => c.category === 'guard' && c.issueKey === 'guard_drop_punching',
+      ),
+    ).toBe(true);
+
+    // Recover right hand at 1800 and keep active frames flowing (<= 1500ms gap)
+    analyzer.processFrame(makeGuardFrame(1800));
+    analyzer.processFrame(makeGuardFrame(2800));
+    analyzer.processFrame(makeGuardFrame(3800));
+
+    // Idle left drop at 5000 (not within 650ms of any right punch)
+    const leftDropFrame = (ts: number) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.62, y: 0.58, z: 0, visibility: 1 },
+      });
+    analyzer.processFrame(leftDropFrame(5000));
+    analyzer.processFrame(leftDropFrame(5500));
+    analyzer.processFrame(makeGuardFrame(5700));
+    analyzer.processFrame(makeGuardFrame(6700));
+
+    // Late-round right drop in final 30% of 10s worked time (at 8000ms >= 7000ms) while throwing left jab
+    analyzer.processFrame(makeGuardFrame(7800));
+    analyzer.processFrame(extendLeftJab(7900));
+    analyzer.processFrame(rightDropFrame(8000));
+    analyzer.processFrame(rightDropFrame(8500));
+    analyzer.processFrame(makeGuardFrame(9000));
+    analyzer.processFrame(makeGuardFrame(10_000));
+
+    const telemetry = analyzer.getTelemetry(10_000);
+    expect(telemetry.guardDropCount).toBe(3);
+    expect(telemetry.guardDropsWhilePunching).toBe(2);
+    expect(telemetry.guardDropsIdle).toBe(1);
+    expect(telemetry.leftGuardDropCount).toBe(1);
+    expect(telemetry.rightGuardDropCount).toBe(2);
+    expect(telemetry.dominantGuardDropSide).toBe('right');
+    expect(telemetry.lateRoundGuardDrops).toBe(1);
+    expect(
+      telemetry.keyMoments?.some((m) => m.type === 'guard_habit'),
+    ).toBe(true);
+  });
+
+  it('computes 3-phase pace curve (opening, mid, finish), post-combo head exits, post_combo_head cue, and keyMoments timeline', () => {
+    const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 30 });
+    const feedGuard = (fromMs: number, toMs: number) => {
+      for (let t = fromMs; t <= toMs; t += 1000) {
+        analyzer.processFrame(makeGuardFrame(t));
+      }
+    };
+    analyzer.processFrame(makeGuardFrame(0));
+    feedGuard(1000, 1000);
+
+    // Helper for punching with either static head or post-combo slip within 800ms
+    const throwWithHead = (
+      t: number,
+      slipAfter: boolean,
+      side: 'left' | 'right' = 'left',
+    ): boolean => {
+      analyzer.processFrame(makeGuardFrame(t - 100));
+      analyzer.processFrame(side === 'left' ? extendLeftJab(t) : extendRightCross(t));
+      analyzer.processFrame(makeGuardFrame(t + 150));
+      if (slipAfter) {
+        analyzer.processFrame(
+          makeGuardFrame(t + 400, {
+            [POSE_LANDMARK.NOSE]: { x: 0.545, y: 0.28, z: -0.05, visibility: 1 },
+          }),
+        );
+        analyzer.processFrame(makeGuardFrame(t + 700));
+        return false;
+      }
+      // Stay frozen on center line past 800ms
+      analyzer.processFrame(makeGuardFrame(t + 400));
+      const c1 = analyzer.processFrame(makeGuardFrame(t + 850));
+      return c1.some(
+        (c) => c.category === 'head_movement' && c.issueKey === 'post_combo_head',
+      );
+    };
+
+    // Opening third [0..10s): 2 punches (12 PPM) — first slips, second freezes on center line!
+    expect(throwWithHead(2000, true, 'left')).toBe(false);
+    feedGuard(3700, 4000);
+    expect(throwWithHead(5000, false, 'right')).toBe(true);
+    feedGuard(6800, 9800);
+
+    // Mid third [10s..20s): 1 punch (6 PPM) — freezes, then 5+s lull
+    expect(throwWithHead(11_000, false, 'left')).toBe(true);
+    feedGuard(12_800, 19_800);
+
+    // Finish third [20s..30s]: 5 punches (30 PPM) — 3-punch flurry with slip + 2-punch combo with slip!
+    analyzer.processFrame(makeGuardFrame(20_800));
+    analyzer.processFrame(makeGuardFrame(21_900));
+    analyzer.processFrame(extendLeftJab(22_000));
+    analyzer.processFrame(makeGuardFrame(22_150));
+    analyzer.processFrame(extendRightCross(22_400));
+    analyzer.processFrame(makeGuardFrame(22_550));
+    analyzer.processFrame(extendLeftJab(22_800));
+    analyzer.processFrame(makeGuardFrame(22_950));
+    // Slip right after the 3-punch flurry!
+    analyzer.processFrame(
+      makeGuardFrame(23_200, {
+        [POSE_LANDMARK.NOSE]: { x: 0.45, y: 0.28, z: -0.05, visibility: 1 },
+      }),
+    );
+    analyzer.processFrame(makeGuardFrame(23_500));
+    feedGuard(24_500, 25_500);
+
+    // 2-punch combo with slip at 26_000 & 26_400
+    analyzer.processFrame(makeGuardFrame(25_900));
+    analyzer.processFrame(extendLeftJab(26_000));
+    analyzer.processFrame(makeGuardFrame(26_150));
+    analyzer.processFrame(extendRightCross(26_400));
+    analyzer.processFrame(makeGuardFrame(26_550));
+    analyzer.processFrame(
+      makeGuardFrame(26_800, {
+        [POSE_LANDMARK.NOSE]: { x: 0.545, y: 0.28, z: -0.05, visibility: 1 },
+      }),
+    );
+    feedGuard(27_800, 29_800);
+    analyzer.processFrame(makeGuardFrame(30_000));
+
+    const telemetry = analyzer.getTelemetry(30_000);
+    expect(telemetry.totalPunches).toBe(8);
+    expect(telemetry.openingPacePpm).toBe(12); // 2 punches in 10s
+    expect(telemetry.midPacePpm).toBe(6); // 1 punch in 10s
+    expect(telemetry.finishPacePpm).toBe(30); // 5 punches in 10s
+    expect(telemetry.comboCount).toBe(2);
+    expect(telemetry.longestCombo).toBe(3);
+    // 5 exchanges total: 2000 (moved), 5000 (static), 11000 (static), 22000-22800 (moved), 26000-26400 (moved) -> 3/5 = 60%
+    expect(telemetry.postComboHeadMovementPercent).toBe(60);
+
+    const moments = telemetry.keyMoments ?? [];
+    expect(moments.length).toBeLessThanOrEqual(6);
+    expect(moments.some((m) => m.type === 'flurry')).toBe(true);
+    expect(moments.some((m) => m.type === 'lull')).toBe(true);
+    expect(moments.some((m) => m.type === 'strong_finish')).toBe(true);
+    for (let i = 1; i < moments.length; i += 1) {
+      expect(moments[i].timestampSec).toBeGreaterThanOrEqual(
+        moments[i - 1].timestampSec,
+      );
+    }
+  });
+
+  it('clamps ultra-short-round PPM metrics <= 10000, deduplicates single late punching guard_habit moment, and preserves completed post-combo exchanges across notifyPause()', () => {
+    // Repro 4a: 1 punch at t=16ms must clamp finishPacePpm/punchesPerMinute <= 10_000
+    const shortAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 10 });
+    shortAnalyzer.processFrame(makeGuardFrame(0));
+    shortAnalyzer.processFrame(extendLeftJab(16));
+    const shortTelemetry = shortAnalyzer.getTelemetry(16);
+    expect(shortTelemetry.totalPunches).toBe(1);
+    expect(shortTelemetry.punchesPerMinute).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.earlyHalfPpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.lateHalfPpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.openingPacePpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.midPacePpm).toBeLessThanOrEqual(10_000);
+    expect(shortTelemetry.finishPacePpm).toBeLessThanOrEqual(10_000);
+
+    // Repro 4b: single late-round punching guard drop emits only ONE guard_habit moment
+    const singleLateDropAnalyzer = new BoxingAnalyzer({
+      roundDurationSeconds: 10,
+      guardDropDebounceMs: 450,
+    });
+    for (let t = 0; t <= 7000; t += 1000) {
+      singleLateDropAnalyzer.processFrame(makeGuardFrame(t));
+    }
+    singleLateDropAnalyzer.processFrame(makeGuardFrame(7800));
+    singleLateDropAnalyzer.processFrame(extendLeftJab(7900));
+    const rightDrop = (ts: number) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.RIGHT_WRIST]: { x: 0.38, y: 0.58, z: 0, visibility: 1 },
+      });
+    singleLateDropAnalyzer.processFrame(rightDrop(7950));
+    singleLateDropAnalyzer.processFrame(rightDrop(8500));
+    singleLateDropAnalyzer.processFrame(makeGuardFrame(9000));
+    singleLateDropAnalyzer.processFrame(makeGuardFrame(10_000));
+
+    const singleLateTelemetry = singleLateDropAnalyzer.getTelemetry(10_000);
+    const guardHabitMoments = (singleLateTelemetry.keyMoments ?? []).filter(
+      (m) => m.type === 'guard_habit',
+    );
+    expect(guardHabitMoments).toHaveLength(1);
+    expect(guardHabitMoments[0].detail).toContain('while throwing left');
+
+    // Repro 4c: notifyPause() after >=800ms static post-punch wait must NOT drop the static exchange
+    const pauseAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 30 });
+    pauseAnalyzer.processFrame(makeGuardFrame(0));
+    // Exchange 1 at t=1000 -> slips head within 400ms (moved: true)
+    pauseAnalyzer.processFrame(makeGuardFrame(900));
+    pauseAnalyzer.processFrame(extendLeftJab(1000));
+    pauseAnalyzer.processFrame(makeGuardFrame(1150));
+    pauseAnalyzer.processFrame(
+      makeGuardFrame(1400, {
+        [POSE_LANDMARK.NOSE]: { x: 0.545, y: 0.28, z: -0.05, visibility: 1 },
+      }),
+    );
+    pauseAnalyzer.processFrame(makeGuardFrame(1700));
+
+    // Exchange 2 at t=2600 -> stays static on center line through t=3500 (900ms >= 800ms), then notifyPause()
+    pauseAnalyzer.processFrame(makeGuardFrame(2500));
+    pauseAnalyzer.processFrame(extendRightCross(2600));
+    pauseAnalyzer.processFrame(makeGuardFrame(2800));
+    pauseAnalyzer.processFrame(makeGuardFrame(3100));
+    pauseAnalyzer.processFrame(makeGuardFrame(3500));
+    pauseAnalyzer.notifyPause();
+
+    const pauseTelemetry = pauseAnalyzer.getTelemetry();
+    expect(pauseTelemetry.postComboHeadMovementPercent).toBe(50);
   });
 });

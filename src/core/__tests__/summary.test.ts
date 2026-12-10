@@ -49,6 +49,14 @@ describe('DeterministicSummaryAdapter', () => {
     expect(adapter.id).toBe('deterministic');
 
     const telemetry = makeTelemetry();
+    const bannedCliches = [
+      'good job overall',
+      'keep working hard',
+      'nice effort',
+      'great round',
+    ];
+    const scripts = new Set<string>();
+
     for (const persona of VOICE_PERSONA_IDS) {
       const summary = await adapter.generateSummary({ telemetry, persona });
 
@@ -59,8 +67,14 @@ describe('DeterministicSummaryAdapter', () => {
       expect(summary.improvements.length).toBeGreaterThanOrEqual(1);
       expect(summary.improvements.length).toBeLessThanOrEqual(2);
 
+      const lowerSpoken = summary.spokenText.toLowerCase();
+      for (const cliche of bannedCliches) {
+        expect(lowerSpoken).not.toContain(cliche);
+      }
+      scripts.add(summary.spokenText);
+
       const words = countWords(summary.spokenText);
-      expect(words).toBeGreaterThanOrEqual(35);
+      expect(words).toBeGreaterThanOrEqual(40);
       expect(words).toBeLessThanOrEqual(68);
 
       expect(summary.scorecard).toMatchObject({
@@ -77,12 +91,15 @@ describe('DeterministicSummaryAdapter', () => {
       });
       expect(summary.scorecard.grade).toMatch(/^[A-F][+-]?$/);
     }
+
+    // All 5 personas generate genuinely distinct coaching voice phrasing
+    expect(scripts.size).toBe(VOICE_PERSONA_IDS.length);
   });
 
   it('handles zero-punch and short early-ended rounds cleanly without NaN', async () => {
     const adapter = new DeterministicSummaryAdapter();
     const zeroRound = makeTelemetry({
-      roundDurationSeconds: 60,
+      roundDurationSeconds: 15,
       elapsedSeconds: 14.3,
       totalPunches: 0,
       leftPunches: 0,
@@ -107,8 +124,11 @@ describe('DeterministicSummaryAdapter', () => {
 
     expect(summary.spokenText).toContain('14s');
     expect(summary.spokenText).not.toContain('NaN');
+    expect(summary.scorecard.roundDurationSeconds).toBe(15);
     expect(summary.scorecard.grade).toBe('D');
     expect(summary.improvements.length).toBeGreaterThanOrEqual(1);
+    expect(countWords(summary.spokenText)).toBeGreaterThanOrEqual(40);
+    expect(countWords(summary.spokenText)).toBeLessThanOrEqual(68);
   });
 
   it('awards top grade and positive strengths for crisp high-output disciplined rounds', async () => {
@@ -138,6 +158,104 @@ describe('DeterministicSummaryAdapter', () => {
     expect(summary.scorecard.grade).toBe('A');
     expect(summary.headline).toContain('(A)');
     expect(summary.strengths.length).toBe(3);
+  });
+
+  it('diagnoses guard drops while punching, single-shot rhythm, 3-phase pace, and post-combo head exits specifically', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+    const flawedRound = makeTelemetry({
+      roundDurationSeconds: 120,
+      elapsedSeconds: 120,
+      totalPunches: 64,
+      leftPunches: 44,
+      rightPunches: 20,
+      punchesPerMinute: 32,
+      guardDisciplinePercent: 78,
+      guardDropCount: 4,
+      leftGuardDropCount: 1,
+      rightGuardDropCount: 3,
+      guardDropsWhilePunching: 3,
+      guardDropsIdle: 1,
+      dominantGuardDropSide: 'right',
+      lateRoundGuardDrops: 2,
+      comboCount: 1,
+      longestCombo: 2,
+      singleShotRatio: 0.78,
+      avgComboLength: 2,
+      openingPacePpm: 42,
+      midPacePpm: 24,
+      finishPacePpm: 30,
+      postComboHeadMovementPercent: 18,
+      headMovementRating: 'low',
+    });
+
+    const summary = await adapter.generateSummary({
+      telemetry: flawedRound,
+      persona: 'old_school_cornerman',
+    });
+
+    expect(summary.spokenText).toContain('Time, kid!');
+    expect(summary.spokenText.toLowerCase()).toContain('right hand dropped');
+    expect(summary.spokenText.toLowerCase()).toContain('counter hook');
+    expect(summary.spokenText.toLowerCase()).toContain('78 percent single shots');
+    expect(summary.spokenText.toLowerCase()).toContain('center line');
+    expect(
+      summary.improvements.some(
+        (item) =>
+          item.toLowerCase().includes('right hand dropped') &&
+          item.toLowerCase().includes('counter hook'),
+      ),
+    ).toBe(true);
+    expect(
+      summary.improvements.some((item) => item.includes('78%') && item.includes('1-2-3')),
+    ).toBe(true);
+    const words = countWords(summary.spokenText);
+    expect(words).toBeGreaterThanOrEqual(45);
+    expect(words).toBeLessThanOrEqual(68);
+  });
+
+  it('highlights combo flurries, strong 3-phase finish, and late-round guard fade when applicable', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+    const flurryRound = makeTelemetry({
+      roundDurationSeconds: 90,
+      elapsedSeconds: 90,
+      totalPunches: 84,
+      leftPunches: 46,
+      rightPunches: 38,
+      punchesPerMinute: 56,
+      earlyHalfPpm: 46,
+      lateHalfPpm: 66,
+      paceDropOffPercent: 0,
+      guardDisciplinePercent: 82,
+      guardDropCount: 2,
+      leftGuardDropCount: 2,
+      rightGuardDropCount: 0,
+      guardDropsWhilePunching: 0,
+      guardDropsIdle: 2,
+      dominantGuardDropSide: 'left',
+      lateRoundGuardDrops: 2,
+      comboCount: 7,
+      longestCombo: 4,
+      singleShotRatio: 0.14,
+      avgComboLength: 3.4,
+      openingPacePpm: 42,
+      midPacePpm: 54,
+      finishPacePpm: 72,
+      postComboHeadMovementPercent: 80,
+      headMovementRating: 'high',
+      lullCount: 0,
+    });
+
+    const summary = await adapter.generateSummary({
+      telemetry: flurryRound,
+      persona: 'default_female',
+    });
+
+    expect(summary.strengths.some((s) => s.includes('7 combinations') && s.includes('4-punch flurry'))).toBe(true);
+    expect(summary.strengths.some((s) => s.includes('72 PPM') && s.includes('42 PPM'))).toBe(true);
+    expect(summary.strengths.some((s) => s.includes('80%'))).toBe(true);
+    expect(summary.improvements.some((i) => i.toLowerCase().includes('final third'))).toBe(true);
+    expect(countWords(summary.spokenText)).toBeGreaterThanOrEqual(40);
+    expect(countWords(summary.spokenText)).toBeLessThanOrEqual(68);
   });
 });
 
@@ -379,5 +497,165 @@ describe('HttpLlmSummaryAdapter', () => {
     expect(typeof parsed.scorecard.elapsedSeconds).toBe('number');
     expect(typeof parsed.scorecard.punchesPerMinute).toBe('number');
     expect(typeof parsed.scorecard.paceDropOffPercent).toBe('number');
+  });
+
+  it('sanitizes NaN/Infinity/1e308 on enriched optional telemetry fields cleanly', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+    const weirdEnriched = makeTelemetry({
+      comboCount: NaN,
+      longestCombo: Infinity,
+      singleShotRatio: NaN,
+      avgComboLength: 1e308,
+      guardDropsWhilePunching: -5,
+      lateRoundGuardDrops: Infinity,
+      openingPacePpm: NaN,
+      midPacePpm: Infinity,
+      finishPacePpm: 1e308,
+      postComboHeadMovementPercent: NaN,
+      keyMoments: [
+        { timestampSec: -1, type: 'flurry', detail: 'bad' },
+        { timestampSec: 12, type: 'flurry', detail: 'Valid 3-punch flurry' },
+      ],
+    });
+
+    const summary = await adapter.generateSummary({
+      telemetry: weirdEnriched,
+      persona: 'default_male',
+    });
+
+    expect(summary.spokenText).not.toContain('NaN');
+    expect(summary.spokenText).not.toContain('Infinity');
+    expect(summary.improvements.join(' ')).not.toContain('NaN');
+    expect(summary.strengths.join(' ')).not.toContain('Infinity');
+  });
+
+  it('never emits "0% ... single shots" on legacy telemetry omitting combo fields and sanitizes invalid roundDurationSeconds in scorecard', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+
+    // Repro 1: Legacy telemetry with totalPunches: 90, punchEvents: [], no comboCount/singleShotRatio
+    const legacy = makeTelemetry({
+      totalPunches: 90,
+      leftPunches: 50,
+      rightPunches: 40,
+      punchEvents: [],
+      guardDisciplinePercent: 95,
+      guardDropCount: 0,
+      leftGuardDropCount: 0,
+      rightGuardDropCount: 0,
+      lullCount: 0,
+      headMovementRating: 'high',
+    });
+    const legacySummary = await adapter.generateSummary({
+      telemetry: legacy,
+      persona: 'default_male',
+    });
+    expect(legacySummary.improvements.join(' ')).not.toContain('0%');
+    expect(legacySummary.improvements.join(' ').toLowerCase()).not.toContain(
+      'single shots',
+    );
+    expect(legacySummary.spokenText.toLowerCase()).not.toContain(
+      '0 percent single shots',
+    );
+
+    // Explicit comboCount: 0 with singleShotRatio: 0 also never formats "0% ... single shots"
+    const zeroComboSummary = await adapter.generateSummary({
+      telemetry: {
+        ...legacy,
+        comboCount: 0,
+        singleShotRatio: 0,
+      },
+      persona: 'default_male',
+    });
+    expect(zeroComboSummary.improvements.join(' ')).not.toContain('0%');
+
+    // Repro 2: NaN, Infinity, -50, and 1e308 roundDurationSeconds sanitize cleanly in scorecard
+    for (const [badDuration, expectedDuration] of [
+      [NaN, 180],
+      [Infinity, 180],
+      [-50, 10],
+      [1e308, 600],
+    ] as const) {
+      const sanitized = await adapter.generateSummary({
+        telemetry: makeTelemetry({ roundDurationSeconds: badDuration }),
+        persona: 'calm_technician',
+      });
+      expect(sanitized.scorecard.roundDurationSeconds).toBe(expectedDuration);
+      expect(
+        Number.isFinite(sanitized.scorecard.roundDurationSeconds),
+      ).toBe(true);
+      const parsed = JSON.parse(JSON.stringify(sanitized)) as typeof sanitized;
+      expect(parsed.scorecard.roundDurationSeconds).toBe(expectedDuration);
+    }
+  });
+
+  it('attributes guardDropsWhilePunching accurately without blaming idle-only hands and uses singular grammar for 1 time / 1 drop', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+
+    // Repro 3a: 3 idle left drops + 1 right drop while punching -> must NOT blame left hand or cite 3 times
+    const mixedDrops = makeTelemetry({
+      guardDisciplinePercent: 80,
+      guardDropCount: 4,
+      leftGuardDropCount: 3,
+      rightGuardDropCount: 1,
+      guardDropsWhilePunching: 1,
+      guardDropsIdle: 3,
+      dominantGuardDropSide: 'left',
+      postComboHeadMovementPercent: 75,
+      headMovementRating: 'high',
+    });
+    const mixedSummary = await adapter.generateSummary({
+      telemetry: mixedDrops,
+      persona: 'old_school_cornerman',
+    });
+    expect(mixedSummary.spokenText.toLowerCase()).not.toContain(
+      'left hand dropped 3',
+    );
+    expect(mixedSummary.spokenText).toContain('dropped 1 time');
+    expect(mixedSummary.spokenText).not.toContain('1 times');
+    expect(mixedSummary.improvements[0].toLowerCase()).not.toContain(
+      'left hand dropped 3',
+    );
+    expect(mixedSummary.improvements[0]).toContain('1 time');
+    expect(mixedSummary.improvements[0]).not.toContain('1 times');
+
+    // When keyMoments explicitly identifies right hand dropping while throwing left -> attributes right hand (1 time)
+    const withMoment = await adapter.generateSummary({
+      telemetry: {
+        ...mixedDrops,
+        keyMoments: [
+          {
+            timestampSec: 18,
+            type: 'guard_habit',
+            detail: 'Right hand dropped while throwing left (1x)',
+          },
+        ],
+      },
+      persona: 'old_school_cornerman',
+    });
+    expect(withMoment.spokenText.toLowerCase()).toContain(
+      'right hand dropped 1 time',
+    );
+    expect(withMoment.improvements[0].toLowerCase()).toContain(
+      'right hand dropped 1 time',
+    );
+
+    // Repro 3b: Singular grammar for 1 idle guard drop ("1 left drop.")
+    const singleIdleDrop = makeTelemetry({
+      guardDisciplinePercent: 84,
+      guardDropCount: 1,
+      leftGuardDropCount: 1,
+      rightGuardDropCount: 0,
+      guardDropsWhilePunching: 0,
+      guardDropsIdle: 1,
+      dominantGuardDropSide: 'left',
+    });
+    const singleIdleSummary = await adapter.generateSummary({
+      telemetry: singleIdleDrop,
+      persona: 'default_male',
+    });
+    expect(singleIdleSummary.spokenText).toContain('1 left drop.');
+    expect(singleIdleSummary.spokenText).not.toContain('1 left drops');
+    expect(singleIdleSummary.improvements[0]).toContain('1 time');
+    expect(singleIdleSummary.improvements[0]).not.toContain('1 times');
   });
 });

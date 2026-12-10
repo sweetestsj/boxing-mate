@@ -1,5 +1,5 @@
 import {
-  ROUND_DURATIONS_SECONDS,
+  normalizeRoundDurationSeconds,
   type RoundDurationSeconds,
   type RoundPhase,
 } from './types.js';
@@ -57,14 +57,7 @@ function resolveDuration(
   candidate: unknown,
   fallback: RoundDurationSeconds = 180,
 ): RoundDurationSeconds {
-  if (
-    typeof candidate === 'number' &&
-    Number.isFinite(candidate) &&
-    (ROUND_DURATIONS_SECONDS as readonly number[]).includes(candidate)
-  ) {
-    return candidate as RoundDurationSeconds;
-  }
-  return fallback;
+  return normalizeRoundDurationSeconds(candidate, fallback);
 }
 
 function isValidTimestamp(nowMs: number): boolean {
@@ -242,7 +235,11 @@ export class RoundTimer {
       return;
     }
 
-    if (remainingActiveMs <= WARNING_10S_REMAINING_MS && !this.warning10sEmitted) {
+    if (
+      remainingActiveMs <= WARNING_10S_REMAINING_MS &&
+      this.durationMs > WARNING_10S_REMAINING_MS &&
+      !this.warning10sEmitted
+    ) {
       this.warning30sEmitted = true;
       this.warning10sEmitted = true;
       events.push({
@@ -253,7 +250,11 @@ export class RoundTimer {
       return;
     }
 
-    if (remainingActiveMs <= WARNING_30S_REMAINING_MS && !this.warning30sEmitted) {
+    if (
+      remainingActiveMs <= WARNING_30S_REMAINING_MS &&
+      this.durationMs > WARNING_30S_REMAINING_MS &&
+      !this.warning30sEmitted
+    ) {
       this.warning30sEmitted = true;
       events.push({
         type: 'warning_30s',
