@@ -200,16 +200,32 @@ function buildPrompts(
       headMovementVariance: telemetry.headMovementVariance,
       postComboHeadMovementPercent: telemetry.postComboHeadMovementPercent ?? 0,
     },
-    footworkAndStance: {
-      footworkRating: telemetry.footworkRating ?? 'untracked',
-      footworkTrackedPercent: telemetry.footworkTrackedPercent ?? 0,
-      stanceBalancePercent: telemetry.stanceBalancePercent ?? 100,
-      crossedFeetCount: telemetry.crossedFeetCount ?? 0,
-      flatFootedCount: telemetry.flatFootedCount ?? 0,
-      detectedStance: telemetry.detectedStance ?? 'unknown',
-    },
+    footworkAndStance:
+      baseline.scorecard.footworkRating !== 'untracked'
+        ? {
+            footworkRating: baseline.scorecard.footworkRating,
+            footworkTrackedPercent: telemetry.footworkTrackedPercent ?? 100,
+            stanceBalancePercent: baseline.scorecard.stanceBalancePercent,
+            crossedFeetCount: telemetry.crossedFeetCount ?? 0,
+            flatFootedCount: telemetry.flatFootedCount ?? 0,
+            detectedStance: baseline.scorecard.detectedStance,
+          }
+        : {
+            footworkRating: 'untracked',
+            footworkTrackedPercent: 0,
+            stanceBalancePercent: 100,
+            crossedFeetCount: 0,
+            flatFootedCount: 0,
+            detectedStance: 'unknown',
+          },
     keyMoments: Array.isArray(telemetry.keyMoments)
-      ? telemetry.keyMoments.slice(0, MAX_KEY_MOMENTS)
+      ? telemetry.keyMoments
+          .filter(
+            (m) =>
+              baseline.scorecard.footworkRating !== 'untracked' ||
+              m?.type !== 'footwork',
+          )
+          .slice(0, MAX_KEY_MOMENTS)
       : [],
   };
 

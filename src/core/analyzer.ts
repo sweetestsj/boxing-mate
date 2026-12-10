@@ -448,7 +448,23 @@ export class BoxingAnalyzer {
         : DEFAULT_MAX_FRAME_GAP_MS;
   }
 
+  private flushFootworkSampleSegment(): void {
+    if (this.footworkSamples.length < 2) {
+      return;
+    }
+    const spanMs =
+      this.footworkSamples[this.footworkSamples.length - 1].activeOffsetMs -
+      this.footworkSamples[0].activeOffsetMs;
+    const segVar = computeFootworkSampleVariance(this.footworkSamples);
+    this.latestFootworkVariance = segVar;
+    if (this.footworkSamples.length >= 3 || spanMs >= 500) {
+      this.footworkVarianceSum += segVar;
+      this.footworkVarianceObservations += 1;
+    }
+  }
+
   private clearTransientFootworkTracking(): void {
+    this.flushFootworkSampleSegment();
     this.crossedCandidateActiveStartMs = null;
     this.crossedCandidateSegmentId = null;
     this.crossedActive = false;
@@ -1009,6 +1025,7 @@ export class BoxingAnalyzer {
         activeNowMs - this.lastFootworkTrackedActiveMs >
           FOOTWORK_UNTRACKED_RESET_GAP_MS
       ) {
+        this.flushFootworkSampleSegment();
         this.footworkSamples = [];
       }
       this.currentFootworkState = 'untracked';
@@ -1174,6 +1191,15 @@ export class BoxingAnalyzer {
     return cues;
   }
 
+  private isFootworkTracked(
+    footworkTrackedPercent: number = this.computeFootworkTrackedPercent(),
+  ): boolean {
+    return (
+      footworkTrackedPercent >= FOOTWORK_MIN_TRACKED_PERCENT &&
+      this.footworkTrackedFrames >= FOOTWORK_MIN_TRACKED_FRAMES
+    );
+  }
+
   private computeFootworkTrackedPercent(): number {
     if (this.validFrames <= 0) {
       return 0;
@@ -1181,8 +1207,10 @@ export class BoxingAnalyzer {
     return roundMetric((this.footworkTrackedFrames / this.validFrames) * 100, 1);
   }
 
-  private computeStanceBalancePercent(): number {
-    if (this.footworkTrackedFrames <= 0) {
+  private computeStanceBalancePercent(
+    footworkTrackedPercent: number = this.computeFootworkTrackedPercent(),
+  ): number {
+    if (!this.isFootworkTracked(footworkTrackedPercent)) {
       return 100;
     }
     return roundMetric(
@@ -1198,15 +1226,26 @@ export class BoxingAnalyzer {
     footworkTrackedPercent: number,
     stanceBalancePercent: number,
   ): FootworkRating {
-    if (
-      footworkTrackedPercent < FOOTWORK_MIN_TRACKED_PERCENT ||
-      this.footworkTrackedFrames < FOOTWORK_MIN_TRACKED_FRAMES
-    ) {
+    if (!this.isFootworkTracked(footworkTrackedPercent)) {
       return 'untracked';
     }
+    let totalVar = this.footworkVarianceSum;
+    let totalObs = this.footworkVarianceObservations;
+    if (this.footworkSamples.length >= 2) {
+      const currentSpanMs =
+        this.footworkSamples[this.footworkSamples.length - 1].activeOffsetMs -
+        this.footworkSamples[0].activeOffsetMs;
+      if (
+        currentSpanMs < this.footworkWindowMs &&
+        (this.footworkSamples.length >= 3 || currentSpanMs >= 500)
+      ) {
+        totalVar += computeFootworkSampleVariance(this.footworkSamples);
+        totalObs += 1;
+      }
+    }
     const avgVariance =
-      this.footworkVarianceObservations > 0
-        ? this.footworkVarianceSum / this.footworkVarianceObservations
+      totalObs > 0
+        ? totalVar / totalObs
         : this.footworkSamples.length >= 2
           ? computeFootworkSampleVariance(this.footworkSamples)
           : this.latestFootworkVariance;
@@ -1226,12 +1265,10 @@ export class BoxingAnalyzer {
     return 'active';
   }
 
-  private computeDetectedStance(): BoxingStance {
-    const trackedPercent = this.computeFootworkTrackedPercent();
-    if (
-      trackedPercent < FOOTWORK_MIN_TRACKED_PERCENT ||
-      this.footworkTrackedFrames < FOOTWORK_MIN_TRACKED_FRAMES
-    ) {
+  private computeDetectedStance(
+    trackedPercent: number = this.computeFootworkTrackedPercent(),
+  ): BoxingStance {
+    if (!this.isFootworkTracked(trackedPercent)) {
       return 'unknown';
     }
     const staggeredFrames = this.orthodoxFrames + this.southpawFrames;
@@ -1715,12 +1752,18 @@ export class BoxingAnalyzer {
     const headMovementRating = classifyHeadMovement(headMovementVariance);
 
     const footworkTrackedPercent = this.computeFootworkTrackedPercent();
-    const stanceBalancePercent = this.computeStanceBalancePercent();
-    const footworkRating = this.computeFootworkRating(
-      footworkTrackedPercent,
-      stanceBalancePercent,
-    );
-    const detectedStance = this.computeDetectedStance();
+    const isFootworkTracked = this.isFootworkTracked(footworkTrackedPercent);
+    const stanceBalancePercent = isFootworkTracked
+      ? this.computeStanceBalancePercent(footworkTrackedPercent)
+      : 100;
+    const footworkRating = isFootworkTracked
+      ? this.computeFootworkRating(footworkTrackedPercent, stanceBalancePercent)
+      : 'untracked';
+    const detectedStance = isFootworkTracked
+      ? this.computeDetectedStance(footworkTrackedPercent)
+      : 'unknown';
+    const crossedFeetCount = isFootworkTracked ? this.crossedFeetCount : 0;
+    const flatFootedCount = isFootworkTracked ? this.flatFootedCount : 0;
 
     const keyMoments = this.buildKeyMoments({
       rawElapsedMs,
@@ -1776,8 +1819,8 @@ export class BoxingAnalyzer {
       footworkRating,
       footworkTrackedPercent,
       stanceBalancePercent,
-      crossedFeetCount: this.crossedFeetCount,
-      flatFootedCount: this.flatFootedCount,
+      crossedFeetCount,
+      flatFootedCount,
       detectedStance,
     };
   }

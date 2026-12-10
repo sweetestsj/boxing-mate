@@ -330,25 +330,35 @@ function extractAnalytics(telemetry: RoundTelemetry): NormalizedAnalytics {
     telemetry.footworkRating === 'untracked'
       ? telemetry.footworkRating
       : 'untracked';
-  const footworkTrackedPercent =
-    telemetry.footworkTrackedPercent !== undefined
-      ? round1(safePercent(telemetry.footworkTrackedPercent, 0))
-      : footworkRating === 'untracked'
-        ? 0
-        : 100;
-  const stanceBalancePercent =
-    telemetry.stanceBalancePercent !== undefined
+  const isFootworkTracked = footworkRating !== 'untracked';
+  const footworkTrackedPercent = isFootworkTracked
+    ? telemetry.footworkTrackedPercent !== undefined
+      ? round1(safePercent(telemetry.footworkTrackedPercent, 100))
+      : 100
+    : 0;
+  const stanceBalancePercent = isFootworkTracked
+    ? telemetry.stanceBalancePercent !== undefined
       ? round1(safePercent(telemetry.stanceBalancePercent, 100))
-      : 100;
-  const crossedFeetCount = safeNonNegativeInt(telemetry.crossedFeetCount);
-  const flatFootedCount = safeNonNegativeInt(telemetry.flatFootedCount);
-  const detectedStance: BoxingStance =
-    telemetry.detectedStance === 'orthodox' ||
-    telemetry.detectedStance === 'southpaw' ||
-    telemetry.detectedStance === 'switch' ||
-    telemetry.detectedStance === 'unknown'
+      : 100
+    : 100;
+  const crossedFeetCount = isFootworkTracked
+    ? safeNonNegativeInt(telemetry.crossedFeetCount)
+    : 0;
+  const flatFootedCount = isFootworkTracked
+    ? safeNonNegativeInt(telemetry.flatFootedCount)
+    : 0;
+  const detectedStance: BoxingStance = isFootworkTracked
+    ? telemetry.detectedStance === 'orthodox' ||
+      telemetry.detectedStance === 'southpaw' ||
+      telemetry.detectedStance === 'switch' ||
+      telemetry.detectedStance === 'unknown'
       ? telemetry.detectedStance
-      : 'unknown';
+      : 'unknown'
+    : 'unknown';
+  const sanitizedKeyMoments = sanitizeKeyMoments(telemetry.keyMoments);
+  const keyMoments = isFootworkTracked
+    ? sanitizedKeyMoments
+    : sanitizedKeyMoments.filter((m) => m.type !== 'footwork');
 
   return {
     roundDurationSeconds: normalizeRoundDurationSeconds(
@@ -390,7 +400,7 @@ function extractAnalytics(telemetry: RoundTelemetry): NormalizedAnalytics {
     crossedFeetCount,
     flatFootedCount,
     detectedStance,
-    keyMoments: sanitizeKeyMoments(telemetry.keyMoments),
+    keyMoments,
   };
 }
 

@@ -1037,4 +1037,89 @@ describe('BoxingAnalyzer', () => {
     ).toBe('switch');
     expect(runStanceFrames(() => ({ leftZ: 0, rightZ: 0 }))).toBe('unknown');
   });
+
+  it('preserves sharp/active footwork mobility across notifyPause(), frame gaps, and untracked waist-up gaps', () => {
+    const feedSharpBouncing = (
+      target: BoxingAnalyzer,
+      startMs: number,
+      endMs: number,
+    ) => {
+      for (let t = startMs; t <= endMs; t += 200) {
+        const step = Math.sin((t / 600) * Math.PI) * 0.045;
+        const bounce = Math.sin((t / 250) * Math.PI) * 0.015;
+        target.analyzeFrame(
+          makeGuardFrame(t, {
+            [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.61 + step, y: 0.94 + bounce, z: -0.09, visibility: 1 },
+            [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.39 + step, y: 0.94 - bounce, z: 0.08, visibility: 1 },
+          }),
+        );
+      }
+    };
+
+    // Repro 1a: 3s sharp bouncing -> notifyPause() must stay 'sharp', never flip to 'flat'
+    const pauseAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    feedSharpBouncing(pauseAnalyzer, 0, 3000);
+    expect(pauseAnalyzer.getTelemetry().footworkRating).toBe('sharp');
+    pauseAnalyzer.notifyPause();
+    expect(pauseAnalyzer.getTelemetry().footworkRating).toBe('sharp');
+
+    // Repro 1b: 2s sharp bouncing -> notifyPause() -> 8s waist-up untracked (22% tracked >= 15%) -> stays 'sharp'
+    const waistUpFollowup = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    feedSharpBouncing(waistUpFollowup, 0, 2000);
+    waistUpFollowup.notifyPause();
+    for (let t = 5000; t <= 12_400; t += 200) {
+      waistUpFollowup.analyzeFrame(
+        makeGuardFrame(t, {
+          [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.5, y: 0.9, z: 0, visibility: 0.1 },
+          [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.5, y: 0.9, z: 0, visibility: 0.1 },
+        }),
+      );
+    }
+    expect(waistUpFollowup.getTelemetry().footworkRating).toBe('sharp');
+
+    // Repro 1c: 2.5s sharp -> >1.5s tracking gap -> 2.5s sharp -> >500ms untracked gap -> stays 'sharp'
+    const gapAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    feedSharpBouncing(gapAnalyzer, 0, 2400);
+    feedSharpBouncing(gapAnalyzer, 10_000, 12_400);
+    for (let t = 13_000; t <= 14_000; t += 500) {
+      gapAnalyzer.analyzeFrame(
+        makeGuardFrame(t, {
+          [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.5, y: 0.9, z: 0, visibility: 0.1 },
+          [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.5, y: 0.9, z: 0, visibility: 0.1 },
+        }),
+      );
+    }
+    expect(gapAnalyzer.getTelemetry().footworkRating).toBe('sharp');
+  });
+
+  it('normalizes untracked telemetry consistently when brief < 5 or < 15% ankle glimpses occur in a waist-up round', () => {
+    const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    // 98 waist-up frames
+    for (let i = 0; i < 98; i += 1) {
+      analyzer.analyzeFrame(
+        makeGuardFrame(i * 200, {
+          [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.5, y: 0.9, z: 0, visibility: 0.2 },
+          [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.5, y: 0.9, z: 0, visibility: 0.2 },
+        }),
+      );
+    }
+    // 2 noisy crossed-ankle frames (2% of round, 500ms apart >= 400ms debounce)
+    for (const ts of [19_600, 20_100]) {
+      analyzer.analyzeFrame(
+        makeGuardFrame(ts, {
+          [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.45, y: 0.92, z: -0.09, visibility: 0.9 },
+          [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.55, y: 0.92, z: 0.09, visibility: 0.9 },
+        }),
+      );
+    }
+
+    const telemetry = analyzer.getTelemetry(20_100);
+    expect(telemetry.footworkRating).toBe('untracked');
+    expect(telemetry.footworkTrackedPercent).toBe(2);
+    expect(telemetry.stanceBalancePercent).toBe(100);
+    expect(telemetry.crossedFeetCount).toBe(0);
+    expect(telemetry.flatFootedCount).toBe(0);
+    expect(telemetry.detectedStance).toBe('unknown');
+    expect(telemetry.keyMoments?.some((m) => m.type === 'footwork')).toBe(false);
+  });
 });

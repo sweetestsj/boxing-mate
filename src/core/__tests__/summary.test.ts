@@ -396,7 +396,7 @@ describe('DeterministicSummaryAdapter', () => {
     expect(countWords(sharpSummary.spokenText)).toBeGreaterThanOrEqual(40);
     expect(countWords(sharpSummary.spokenText)).toBeLessThanOrEqual(68);
 
-    // 4. Adversarial NaN/Infinity footwork telemetry sanitizes cleanly
+    // 4. Adversarial NaN/Infinity & contradictory untracked footwork telemetry sanitizes cleanly
     const weirdFootwork = await adapter.generateSummary({
       telemetry: makeTelemetry({
         footworkRating: 'invalid' as never,
@@ -413,6 +413,24 @@ describe('DeterministicSummaryAdapter', () => {
     expect(weirdFootwork.scorecard.stanceBalancePercent).toBe(100);
     expect(weirdFootwork.scorecard.detectedStance).toBe('unknown');
     expect(weirdFootwork.spokenText).not.toContain('NaN');
+
+    const contradictoryUntracked = await adapter.generateSummary({
+      telemetry: makeTelemetry({
+        footworkRating: 'untracked',
+        footworkTrackedPercent: 2,
+        stanceBalancePercent: 0,
+        crossedFeetCount: 4,
+        flatFootedCount: 2,
+        detectedStance: 'orthodox',
+        keyMoments: [{ timestampSec: 19.6, type: 'footwork', detail: 'Feet crossed (1x)' }],
+      }),
+      persona: 'old_school_cornerman',
+    });
+    expect(contradictoryUntracked.scorecard.footworkRating).toBe('untracked');
+    expect(contradictoryUntracked.scorecard.stanceBalancePercent).toBe(100);
+    expect(contradictoryUntracked.scorecard.detectedStance).toBe('unknown');
+    expect(contradictoryUntracked.spokenText.toLowerCase()).not.toContain('crossed');
+    expect(contradictoryUntracked.improvements.join(' ').toLowerCase()).not.toContain('crossed');
   });
 });
 
