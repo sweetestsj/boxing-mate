@@ -187,7 +187,8 @@ body,
 .phase-pill,
 .rec-pill,
 .wakelock-pill,
-.guard-pill {
+.guard-pill,
+.footwork-pill {
   display: inline-flex;
   align-items: center;
   padding: 0.25rem 0.55rem;
@@ -333,11 +334,19 @@ body,
   left: 0;
   right: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.4rem;
   padding: 0.625rem;
   background: linear-gradient(0deg, rgba(11, 13, 16, 0.9) 0%, rgba(11, 13, 16, 0) 100%);
+}
+
+.hud-status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
 }
 
 .hud-stat {
@@ -363,16 +372,30 @@ body,
   color: var(--text-primary);
 }
 
-.guard-pill-ok {
+.guard-pill-ok,
+.footwork-pill-ok {
   background-color: rgba(16, 185, 129, 0.18);
   color: #a7f3d0;
   border: 1px solid rgba(16, 185, 129, 0.45);
 }
 
-.guard-pill-alert {
+.guard-pill-alert,
+.footwork-pill-alert {
   background-color: rgba(225, 29, 72, 0.28);
   color: #fecdd3;
   border: 1px solid var(--crimson);
+}
+
+.footwork-pill-warn {
+  background-color: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+}
+
+.footwork-pill-muted {
+  background-color: rgba(18, 22, 28, 0.85);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
 }
 
 .replay-toolbar {
@@ -825,6 +848,10 @@ body,
   border-radius: 0.625rem;
   background-color: var(--bg-root);
   border: 1px solid var(--border-subtle);
+}
+
+.scorecard-cell-wide {
+  grid-column: 1 / -1;
 }
 
 .scorecard-label {

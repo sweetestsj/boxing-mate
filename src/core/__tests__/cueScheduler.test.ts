@@ -26,9 +26,10 @@ function makeCue(
 }
 
 describe('CueScheduler', () => {
-  it('orders category priority as pacing > guard > lull > head_movement > positive', () => {
+  it('orders category priority as pacing > guard > footwork > lull > head_movement > positive', () => {
     expect(CUE_CATEGORY_RANK.pacing).toBeGreaterThan(CUE_CATEGORY_RANK.guard);
-    expect(CUE_CATEGORY_RANK.guard).toBeGreaterThan(CUE_CATEGORY_RANK.lull);
+    expect(CUE_CATEGORY_RANK.guard).toBeGreaterThan(CUE_CATEGORY_RANK.footwork);
+    expect(CUE_CATEGORY_RANK.footwork).toBeGreaterThan(CUE_CATEGORY_RANK.lull);
     expect(CUE_CATEGORY_RANK.lull).toBeGreaterThan(CUE_CATEGORY_RANK.head_movement);
     expect(CUE_CATEGORY_RANK.head_movement).toBeGreaterThan(
       CUE_CATEGORY_RANK.positive,
@@ -40,12 +41,24 @@ describe('CueScheduler', () => {
         makeCue('positive', 'low', 'good'),
         makeCue('head_movement', 'medium', 'head'),
         makeCue('lull', 'medium', 'lull'),
+        makeCue('footwork', 'high', 'crossed_feet'),
         makeCue('guard', 'high', 'left_guard_drop'),
       ],
       1000,
     );
 
     expect(selected?.category).toBe('guard');
+
+    const selectedFootwork = scheduler.selectCue(
+      [
+        makeCue('positive', 'low', 'good'),
+        makeCue('head_movement', 'medium', 'head'),
+        makeCue('lull', 'medium', 'lull'),
+        makeCue('footwork', 'high', 'crossed_feet'),
+      ],
+      10_000,
+    );
+    expect(selectedFootwork?.category).toBe('footwork');
   });
 
   it('enforces default 5500ms global cooldown and 12000ms per-issue cooldown', () => {

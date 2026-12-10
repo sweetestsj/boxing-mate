@@ -37,6 +37,22 @@ const UPPER_BODY_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
   [POSE_LANDMARK.LEFT_HIP, POSE_LANDMARK.RIGHT_HIP],
 ];
 
+const LOWER_BODY_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
+  [POSE_LANDMARK.LEFT_HIP, POSE_LANDMARK.LEFT_KNEE],
+  [POSE_LANDMARK.LEFT_KNEE, POSE_LANDMARK.LEFT_ANKLE],
+  [POSE_LANDMARK.RIGHT_HIP, POSE_LANDMARK.RIGHT_KNEE],
+  [POSE_LANDMARK.RIGHT_KNEE, POSE_LANDMARK.RIGHT_ANKLE],
+];
+
+function isOverlayLandmarkVisible(lm: PoseLandmark | undefined): lm is PoseLandmark {
+  return Boolean(
+    lm &&
+      Number.isFinite(lm.x) &&
+      Number.isFinite(lm.y) &&
+      (lm.visibility === undefined || lm.visibility >= 0.35),
+  );
+}
+
 async function defaultCreateLandmarker(
   wasmBasePath: string,
   modelAssetPath: string,
@@ -171,6 +187,39 @@ export function drawPoseOverlay(
     ctx.stroke();
   }
 
+  // Subtle lower-body skeleton connections (hip -> knee -> ankle) when visible
+  ctx.strokeStyle = 'rgba(244, 246, 248, 0.42)';
+  ctx.lineWidth = 2.5;
+  for (const [startIdx, endIdx] of LOWER_BODY_CONNECTIONS) {
+    const a = landmarks[startIdx];
+    const b = landmarks[endIdx];
+    if (!isOverlayLandmarkVisible(a) || !isOverlayLandmarkVisible(b)) {
+      continue;
+    }
+    ctx.beginPath();
+    ctx.moveTo(projectX(a.x), projectY(a.y));
+    ctx.lineTo(projectX(b.x), projectY(b.y));
+    ctx.stroke();
+  }
+
+  // Subtle ankle base line when both ankles are visible
+  const leftAnkle = landmarks[POSE_LANDMARK.LEFT_ANKLE];
+  const rightAnkle = landmarks[POSE_LANDMARK.RIGHT_ANKLE];
+  if (isOverlayLandmarkVisible(leftAnkle) && isOverlayLandmarkVisible(rightAnkle)) {
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.48)';
+    ctx.lineWidth = 2;
+    if (typeof ctx.setLineDash === 'function') {
+      ctx.setLineDash([5, 4]);
+    }
+    ctx.beginPath();
+    ctx.moveTo(projectX(leftAnkle.x), projectY(leftAnkle.y));
+    ctx.lineTo(projectX(rightAnkle.x), projectY(rightAnkle.y));
+    ctx.stroke();
+    if (typeof ctx.setLineDash === 'function') {
+      ctx.setLineDash([]);
+    }
+  }
+
   const keyJoints = [
     POSE_LANDMARK.NOSE,
     POSE_LANDMARK.LEFT_SHOULDER,
@@ -181,7 +230,7 @@ export function drawPoseOverlay(
   ctx.fillStyle = '#f4f6f8';
   for (const idx of keyJoints) {
     const pt = landmarks[idx];
-    if (!pt || (pt.visibility !== undefined && pt.visibility < 0.35)) {
+    if (!isOverlayLandmarkVisible(pt)) {
       continue;
     }
     ctx.beginPath();
@@ -189,11 +238,28 @@ export function drawPoseOverlay(
     ctx.fill();
   }
 
+  // Subtle lower-body joint dots (knees & ankles)
+  ctx.fillStyle = 'rgba(244, 246, 248, 0.72)';
+  for (const idx of [
+    POSE_LANDMARK.LEFT_KNEE,
+    POSE_LANDMARK.RIGHT_KNEE,
+    POSE_LANDMARK.LEFT_ANKLE,
+    POSE_LANDMARK.RIGHT_ANKLE,
+  ]) {
+    const pt = landmarks[idx];
+    if (!isOverlayLandmarkVisible(pt)) {
+      continue;
+    }
+    ctx.beginPath();
+    ctx.arc(projectX(pt.x), projectY(pt.y), 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   // Highlight gloves / wrists in boxing crimson
   ctx.fillStyle = '#e11d48';
   for (const idx of [POSE_LANDMARK.LEFT_WRIST, POSE_LANDMARK.RIGHT_WRIST]) {
     const wrist = landmarks[idx];
-    if (!wrist || (wrist.visibility !== undefined && wrist.visibility < 0.35)) {
+    if (!isOverlayLandmarkVisible(wrist)) {
       continue;
     }
     ctx.beginPath();

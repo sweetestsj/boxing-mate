@@ -257,6 +257,181 @@ describe('DeterministicSummaryAdapter', () => {
     expect(countWords(summary.spokenText)).toBeGreaterThanOrEqual(40);
     expect(countWords(summary.spokenText)).toBeLessThanOrEqual(68);
   });
+
+  it('defaults legacy telemetry footwork fields gracefully without inventing footwork criticism', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+    const legacy = makeTelemetry();
+    const summary = await adapter.generateSummary({
+      telemetry: legacy,
+      persona: 'default_male',
+    });
+
+    expect(summary.scorecard.footworkRating).toBe('untracked');
+    expect(summary.scorecard.stanceBalancePercent).toBe(100);
+    expect(summary.scorecard.detectedStance).toBe('unknown');
+    const combinedText = [
+      summary.spokenText,
+      ...summary.strengths,
+      ...summary.improvements,
+    ]
+      .join(' ')
+      .toLowerCase();
+    expect(combinedText).not.toContain('crossed');
+    expect(combinedText).not.toContain('flat-footed');
+    expect(combinedText).not.toContain('ankles together');
+  });
+
+  it('weaves crossed-feet, flat-footed, and sharp footwork insights within 40-68 spoken words across all 7 personas', async () => {
+    const adapter = new DeterministicSummaryAdapter();
+
+    // 1. Crossed feet -> prescribes lead-foot-first drill & cites balance
+    const crossedTelemetry = makeTelemetry({
+      guardDisciplinePercent: 94,
+      guardDropCount: 0,
+      leftGuardDropCount: 0,
+      rightGuardDropCount: 0,
+      headMovementRating: 'moderate',
+      postComboHeadMovementPercent: 65,
+      lullCount: 0,
+      paceDropOffPercent: 10,
+      footworkRating: 'active',
+      footworkTrackedPercent: 98,
+      stanceBalancePercent: 78,
+      crossedFeetCount: 3,
+      flatFootedCount: 0,
+      detectedStance: 'orthodox',
+    });
+
+    for (const persona of VOICE_PERSONA_IDS) {
+      const summary = await adapter.generateSummary({
+        telemetry: crossedTelemetry,
+        persona,
+      });
+      expect(summary.scorecard.footworkRating).toBe('active');
+      expect(summary.scorecard.stanceBalancePercent).toBe(78);
+      expect(summary.scorecard.detectedStance).toBe('orthodox');
+      expect(
+        summary.improvements.some((item) =>
+          item.toLowerCase().includes('step lead foot first'),
+        ),
+      ).toBe(true);
+      expect(summary.spokenText.toLowerCase()).toContain('crossed your feet 3 times');
+      const words = countWords(summary.spokenText);
+      expect(words).toBeGreaterThanOrEqual(40);
+      expect(words).toBeLessThanOrEqual(68);
+    }
+
+    // 2. Flat-footed -> prescribes balls-of-feet pivot drill
+    const flatTelemetry = makeTelemetry({
+      guardDisciplinePercent: 94,
+      guardDropCount: 0,
+      leftGuardDropCount: 0,
+      rightGuardDropCount: 0,
+      headMovementRating: 'moderate',
+      postComboHeadMovementPercent: 65,
+      lullCount: 0,
+      paceDropOffPercent: 10,
+      comboCount: 4,
+      singleShotRatio: 0.2,
+      footworkRating: 'flat',
+      footworkTrackedPercent: 95,
+      stanceBalancePercent: 96,
+      crossedFeetCount: 0,
+      flatFootedCount: 2,
+      detectedStance: 'southpaw',
+    });
+
+    for (const persona of VOICE_PERSONA_IDS) {
+      const summary = await adapter.generateSummary({
+        telemetry: flatTelemetry,
+        persona,
+      });
+      expect(summary.scorecard.footworkRating).toBe('flat');
+      expect(summary.scorecard.detectedStance).toBe('southpaw');
+      expect(
+        summary.improvements.some((item) =>
+          item.toLowerCase().includes('balls of your feet'),
+        ),
+      ).toBe(true);
+      expect(summary.spokenText.toLowerCase()).toContain('flat');
+      const words = countWords(summary.spokenText);
+      expect(words).toBeGreaterThanOrEqual(40);
+      expect(words).toBeLessThanOrEqual(68);
+    }
+
+    // 3. Sharp footwork -> praised in strengths & spoken script
+    const sharpFootworkTelemetry = makeTelemetry({
+      totalPunches: 120,
+      leftPunches: 68,
+      rightPunches: 52,
+      punchesPerMinute: 40,
+      earlyHalfPpm: 40,
+      lateHalfPpm: 40,
+      paceDropOffPercent: 0,
+      guardDisciplinePercent: 95,
+      guardDropCount: 0,
+      leftGuardDropCount: 0,
+      rightGuardDropCount: 0,
+      lullCount: 0,
+      headMovementRating: 'moderate',
+      postComboHeadMovementPercent: 65,
+      comboCount: 0,
+      footworkRating: 'sharp',
+      footworkTrackedPercent: 100,
+      stanceBalancePercent: 98,
+      crossedFeetCount: 0,
+      flatFootedCount: 0,
+      detectedStance: 'orthodox',
+    });
+    const sharpSummary = await adapter.generateSummary({
+      telemetry: sharpFootworkTelemetry,
+      persona: 'calm_technician',
+    });
+    expect(
+      sharpSummary.strengths.some(
+        (s) => s.toLowerCase().includes('sharp') && s.toLowerCase().includes('98%'),
+      ),
+    ).toBe(true);
+    expect(sharpSummary.spokenText.toLowerCase()).toContain('sharp orthodox footwork');
+    expect(countWords(sharpSummary.spokenText)).toBeGreaterThanOrEqual(40);
+    expect(countWords(sharpSummary.spokenText)).toBeLessThanOrEqual(68);
+
+    // 4. Adversarial NaN/Infinity & contradictory untracked footwork telemetry sanitizes cleanly
+    const weirdFootwork = await adapter.generateSummary({
+      telemetry: makeTelemetry({
+        footworkRating: 'invalid' as never,
+        footworkTrackedPercent: NaN,
+        stanceBalancePercent: Infinity,
+        crossedFeetCount: -3,
+        flatFootedCount: NaN,
+        detectedStance: 'invalid' as never,
+        keyMoments: [{ timestampSec: 12, type: 'footwork', detail: 'Feet crossed (1x)' }],
+      }),
+      persona: 'default_male',
+    });
+    expect(weirdFootwork.scorecard.footworkRating).toBe('untracked');
+    expect(weirdFootwork.scorecard.stanceBalancePercent).toBe(100);
+    expect(weirdFootwork.scorecard.detectedStance).toBe('unknown');
+    expect(weirdFootwork.spokenText).not.toContain('NaN');
+
+    const contradictoryUntracked = await adapter.generateSummary({
+      telemetry: makeTelemetry({
+        footworkRating: 'untracked',
+        footworkTrackedPercent: 2,
+        stanceBalancePercent: 0,
+        crossedFeetCount: 4,
+        flatFootedCount: 2,
+        detectedStance: 'orthodox',
+        keyMoments: [{ timestampSec: 19.6, type: 'footwork', detail: 'Feet crossed (1x)' }],
+      }),
+      persona: 'old_school_cornerman',
+    });
+    expect(contradictoryUntracked.scorecard.footworkRating).toBe('untracked');
+    expect(contradictoryUntracked.scorecard.stanceBalancePercent).toBe(100);
+    expect(contradictoryUntracked.scorecard.detectedStance).toBe('unknown');
+    expect(contradictoryUntracked.spokenText.toLowerCase()).not.toContain('crossed');
+    expect(contradictoryUntracked.improvements.join(' ').toLowerCase()).not.toContain('crossed');
+  });
 });
 
 describe('HttpLlmSummaryAdapter', () => {

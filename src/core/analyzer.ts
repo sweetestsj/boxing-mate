@@ -1,8 +1,12 @@
 import {
   POSE_LANDMARK,
   normalizeRoundDurationSeconds,
+  type AnalyzerFrameResult,
+  type BoxingStance,
   type CoachingCue,
   type DominantGuardDropSide,
+  type FootworkLiveState,
+  type FootworkRating,
   type GuardDropEvent,
   type HeadMovementRating,
   type PoseFrame,
@@ -14,9 +18,13 @@ import {
   type RoundTelemetry,
 } from './types.js';
 
+export type { AnalyzerFrameResult, FootworkLiveState };
+
 export const DEFAULT_GUARD_DROP_DEBOUNCE_MS = 450;
+export const DEFAULT_CROSSED_FEET_DEBOUNCE_MS = 400;
 export const DEFAULT_LULL_THRESHOLD_MS = 5000;
 export const DEFAULT_HEAD_WINDOW_MS = 3000;
+export const DEFAULT_FOOTWORK_WINDOW_MS = 4500;
 export const DEFAULT_MIN_VISIBILITY = 0.45;
 export const DEFAULT_MAX_FRAME_GAP_MS = 1500;
 
@@ -47,6 +55,21 @@ const POST_COMBO_HEAD_EXCURSION_THRESHOLD = 0.12;
 const POST_COMBO_CUE_WINDOW_MS = 3000;
 const LATE_ROUND_START_FRACTION = 0.7;
 
+const FOOTWORK_MIN_SAMPLES = 5;
+const FOOTWORK_MIN_TRACKED_FRAMES = 5;
+const FOOTWORK_MIN_TRACKED_PERCENT = 15;
+const FOOTWORK_UNTRACKED_RESET_GAP_MS = 500;
+const NARROW_BASE_SPREAD_RATIO = 0.35;
+const CROSSOVER_SPREAD_RATIO = -0.05;
+const FLAT_FOOTED_VARIANCE_THRESHOLD = 0.0015;
+const FLAT_FOOTED_RECOVERY_THRESHOLD = 0.0022;
+const SHARP_FOOTWORK_VARIANCE_THRESHOLD = 0.008;
+const FLAT_FOOTED_EPISODE_COOLDOWN_MS = 8000;
+const STANCE_Z_STAGGER_RATIO = 0.12;
+const STANCE_MIN_STAGGERED_FRAMES = 3;
+const STANCE_MIN_STAGGER_RATIO = 0.25;
+const STANCE_DOMINANCE_THRESHOLD = 0.75;
+
 const POSITIVE_WINDOW_MS = 8000;
 const POSITIVE_MIN_RECENT_PUNCHES = 4;
 const POSITIVE_MIN_GUARD_DISCIPLINE = 85;
@@ -54,8 +77,10 @@ const POSITIVE_MIN_GUARD_DISCIPLINE = 85;
 export interface BoxingAnalyzerOptions {
   roundDurationSeconds?: RoundDurationSeconds;
   guardDropDebounceMs?: number;
+  crossedFeetDebounceMs?: number;
   lullThresholdMs?: number;
   headWindowMs?: number;
+  footworkWindowMs?: number;
   minVisibility?: number;
   maxFrameGapMs?: number;
 }
@@ -77,6 +102,28 @@ interface HeadSample {
   activeOffsetMs: number;
   normX: number;
   normY: number;
+}
+
+interface FootworkSample {
+  activeOffsetMs: number;
+  midX: number;
+  midY: number;
+  leftX: number;
+  leftY: number;
+  rightX: number;
+  rightY: number;
+  shoulderWidth: number;
+}
+
+interface CrossedFeetRecord {
+  activeOffsetMs: number;
+  durationMs: number;
+  isCrossover: boolean;
+}
+
+interface FlatFootedRecord {
+  activeOffsetMs: number;
+  durationMs: number;
 }
 
 interface PunchRecord {
@@ -219,6 +266,53 @@ function roundMetric(value: number, decimals = 1): number {
   return Number.isFinite(rounded) ? rounded : 0;
 }
 
+function computeFootworkSampleVariance(
+  samples: readonly FootworkSample[],
+): number {
+  if (samples.length < 2) {
+    return 0;
+  }
+  let sumMidX = 0;
+  let sumMidY = 0;
+  let sumLX = 0;
+  let sumLY = 0;
+  let sumRX = 0;
+  let sumRY = 0;
+  let sumShoulder = 0;
+  for (const s of samples) {
+    sumMidX += s.midX;
+    sumMidY += s.midY;
+    sumLX += s.leftX;
+    sumLY += s.leftY;
+    sumRX += s.rightX;
+    sumRY += s.rightY;
+    sumShoulder += s.shoulderWidth;
+  }
+  const n = samples.length;
+  const meanMidX = sumMidX / n;
+  const meanMidY = sumMidY / n;
+  const meanLX = sumLX / n;
+  const meanLY = sumLY / n;
+  const meanRX = sumRX / n;
+  const meanRY = sumRY / n;
+  const meanShoulder = sumShoulder / n;
+  if (!Number.isFinite(meanShoulder) || meanShoulder < MIN_SHOULDER_WIDTH) {
+    return 0;
+  }
+  const normSq = meanShoulder * meanShoulder;
+  let sqMid = 0;
+  let sqL = 0;
+  let sqR = 0;
+  for (const s of samples) {
+    sqMid += (s.midX - meanMidX) ** 2 + (s.midY - meanMidY) ** 2;
+    sqL += (s.leftX - meanLX) ** 2 + (s.leftY - meanLY) ** 2;
+    sqR += (s.rightX - meanRX) ** 2 + (s.rightY - meanRY) ** 2;
+  }
+  const midVar = sqMid / n / normSq;
+  const indVar = (sqL + sqR) / (2 * n) / normSq;
+  return Math.max(midVar, indVar);
+}
+
 function clampPpm(value: number): number {
   const rounded = roundMetric(value, 1);
   if (rounded <= 0) {
@@ -239,8 +333,10 @@ function clampPpm(value: number): number {
 export class BoxingAnalyzer {
   private roundDurationSeconds: RoundDurationSeconds;
   private readonly guardDropDebounceMs: number;
+  private readonly crossedFeetDebounceMs: number;
   private readonly lullThresholdMs: number;
   private readonly headWindowMs: number;
+  private readonly footworkWindowMs: number;
   private readonly minVisibility: number;
   private readonly maxFrameGapMs: number;
 
@@ -277,6 +373,27 @@ export class BoxingAnalyzer {
   private headVarianceObservations = 0;
   private firstStaticHeadOffsetMs: number | null = null;
 
+  private validFrames = 0;
+  private footworkTrackedFrames = 0;
+  private solidBaseFrames = 0;
+  private lastFootworkTrackedActiveMs: number | null = null;
+  private crossedCandidateActiveStartMs: number | null = null;
+  private crossedCandidateSegmentId: number | null = null;
+  private crossedActive = false;
+  private crossedFeetCount = 0;
+  private crossedEpisodes: CrossedFeetRecord[] = [];
+  private footworkSamples: FootworkSample[] = [];
+  private footworkVarianceSum = 0;
+  private footworkVarianceObservations = 0;
+  private latestFootworkVariance = 0;
+  private flatFootedActive = false;
+  private flatFootedCount = 0;
+  private lastFlatFootedEpisodeMs: number | null = null;
+  private flatFootedRecords: FlatFootedRecord[] = [];
+  private orthodoxFrames = 0;
+  private southpawFrames = 0;
+  private currentFootworkState: FootworkLiveState = 'untracked';
+
   private currentExchange: PunchExchangeState | null = null;
   private completedExchanges: CompletedExchange[] = [];
   private consecutiveSingleShots = 0;
@@ -292,6 +409,12 @@ export class BoxingAnalyzer {
       options.guardDropDebounceMs >= 0
         ? options.guardDropDebounceMs
         : DEFAULT_GUARD_DROP_DEBOUNCE_MS;
+    this.crossedFeetDebounceMs =
+      typeof options?.crossedFeetDebounceMs === 'number' &&
+      Number.isFinite(options.crossedFeetDebounceMs) &&
+      options.crossedFeetDebounceMs >= 0
+        ? options.crossedFeetDebounceMs
+        : DEFAULT_CROSSED_FEET_DEBOUNCE_MS;
     this.lullThresholdMs =
       typeof options?.lullThresholdMs === 'number' &&
       Number.isFinite(options.lullThresholdMs) &&
@@ -304,6 +427,12 @@ export class BoxingAnalyzer {
       options.headWindowMs > 0
         ? options.headWindowMs
         : DEFAULT_HEAD_WINDOW_MS;
+    this.footworkWindowMs =
+      typeof options?.footworkWindowMs === 'number' &&
+      Number.isFinite(options.footworkWindowMs) &&
+      options.footworkWindowMs > 0
+        ? options.footworkWindowMs
+        : DEFAULT_FOOTWORK_WINDOW_MS;
     this.minVisibility =
       typeof options?.minVisibility === 'number' &&
       Number.isFinite(options.minVisibility) &&
@@ -319,15 +448,40 @@ export class BoxingAnalyzer {
         : DEFAULT_MAX_FRAME_GAP_MS;
   }
 
+  private flushFootworkSampleSegment(): void {
+    if (this.footworkSamples.length < 2) {
+      return;
+    }
+    const spanMs =
+      this.footworkSamples[this.footworkSamples.length - 1].activeOffsetMs -
+      this.footworkSamples[0].activeOffsetMs;
+    const segVar = computeFootworkSampleVariance(this.footworkSamples);
+    this.latestFootworkVariance = segVar;
+    if (this.footworkSamples.length >= 3 || spanMs >= 500) {
+      this.footworkVarianceSum += segVar;
+      this.footworkVarianceObservations += 1;
+    }
+  }
+
+  private clearTransientFootworkTracking(): void {
+    this.flushFootworkSampleSegment();
+    this.crossedCandidateActiveStartMs = null;
+    this.crossedCandidateSegmentId = null;
+    this.crossedActive = false;
+    this.footworkSamples = [];
+    this.flatFootedActive = false;
+  }
+
   /**
    * Signals an explicit pause / tracking break so the next resumed frame does not
-   * bridge transient guard drops, velocity spikes, combos, or rolling head samples across the pause.
+   * bridge transient guard drops, velocity spikes, combos, footwork windows, or rolling head samples across the pause.
    */
   notifyPause(): void {
     this.hasPauseBreak = true;
     clearTransientArmTracking(this.leftArm);
     clearTransientArmTracking(this.rightArm);
     this.headSamples = [];
+    this.clearTransientFootworkTracking();
     if (this.currentExchange) {
       if (
         this.currentExchange.movedAfterLastPunch ||
@@ -376,11 +530,38 @@ export class BoxingAnalyzer {
     this.headVarianceSum = 0;
     this.headVarianceObservations = 0;
     this.firstStaticHeadOffsetMs = null;
+    this.validFrames = 0;
+    this.footworkTrackedFrames = 0;
+    this.solidBaseFrames = 0;
+    this.lastFootworkTrackedActiveMs = null;
+    this.crossedCandidateActiveStartMs = null;
+    this.crossedCandidateSegmentId = null;
+    this.crossedActive = false;
+    this.crossedFeetCount = 0;
+    this.crossedEpisodes = [];
+    this.footworkSamples = [];
+    this.footworkVarianceSum = 0;
+    this.footworkVarianceObservations = 0;
+    this.latestFootworkVariance = 0;
+    this.flatFootedActive = false;
+    this.flatFootedCount = 0;
+    this.lastFlatFootedEpisodeMs = null;
+    this.flatFootedRecords = [];
+    this.orthodoxFrames = 0;
+    this.southpawFrames = 0;
+    this.currentFootworkState = 'untracked';
     this.currentExchange = null;
     this.completedExchanges = [];
     this.consecutiveSingleShots = 0;
     this.cuesDelivered = [];
     this.cueSequence = 0;
+  }
+
+  /**
+   * Returns the most recent live footwork HUD state.
+   */
+  getFootworkState(): FootworkLiveState {
+    return this.currentFootworkState;
   }
 
   /**
@@ -395,6 +576,19 @@ export class BoxingAnalyzer {
    * Invalid, low-visibility, NaN, or out-of-order frames are gracefully ignored.
    */
   processFrame(frame: PoseFrame): CoachingCue[] {
+    return this.analyzeFrame(frame).cues;
+  }
+
+  /**
+   * Processes one `PoseFrame` and returns candidate cues alongside live footwork & stance status.
+   */
+  analyzeFrame(frame: PoseFrame): AnalyzerFrameResult {
+    const ignored = (): AnalyzerFrameResult => ({
+      cues: [],
+      footworkState: this.currentFootworkState,
+      detectedStance: this.computeDetectedStance(),
+    });
+
     if (
       !frame ||
       typeof frame !== 'object' ||
@@ -402,12 +596,12 @@ export class BoxingAnalyzer {
       frame.timestampMs < 0 ||
       !Array.isArray(frame.landmarks)
     ) {
-      return [];
+      return ignored();
     }
 
     const timestampMs = frame.timestampMs;
     if (this.lastTimestampMs !== null && timestampMs <= this.lastTimestampMs) {
-      return [];
+      return ignored();
     }
 
     const landmarks = frame.landmarks;
@@ -428,7 +622,7 @@ export class BoxingAnalyzer {
       !isValidLandmark(leftWrist, this.minVisibility) ||
       !isValidLandmark(rightWrist, this.minVisibility)
     ) {
-      return [];
+      return ignored();
     }
 
     const shoulderWidth = Math.hypot(
@@ -436,7 +630,7 @@ export class BoxingAnalyzer {
       leftShoulder.y - rightShoulder.y,
     );
     if (!Number.isFinite(shoulderWidth) || shoulderWidth < MIN_SHOULDER_WIDTH) {
-      return [];
+      return ignored();
     }
 
     const rawDtMs =
@@ -447,12 +641,14 @@ export class BoxingAnalyzer {
 
     this.lastTimestampMs = timestampMs;
     this.hasPauseBreak = false;
+    this.validFrames += 1;
 
     if (isTrackingGap) {
       this.trackingSegmentId += 1;
       clearTransientArmTracking(this.leftArm);
       clearTransientArmTracking(this.rightArm);
       this.headSamples = [];
+      this.clearTransientFootworkTracking();
       if (this.currentExchange) {
         if (
           !this.currentExchange.movedAfterLastPunch &&
@@ -748,7 +944,21 @@ export class BoxingAnalyzer {
       }
     }
 
-    // 5. Positive reinforcement cue for sustained crisp pace + high guard discipline
+    // 5. Footwork & stance base analysis (strictly gated on ankle visibility)
+    const footworkCues = this.updateFootwork(
+      landmarks,
+      leftShoulder,
+      rightShoulder,
+      shoulderMidY,
+      shoulderWidth,
+      timestampMs,
+      activeNowMs,
+    );
+    for (const fc of footworkCues) {
+      candidates.push(fc);
+    }
+
+    // 6. Positive reinforcement cue for sustained crisp pace + high guard discipline
     if (
       activeNowMs >= POSITIVE_WINDOW_MS &&
       !this.leftArm.dropActive &&
@@ -780,7 +990,303 @@ export class BoxingAnalyzer {
       }
     }
 
-    return candidates;
+    return {
+      cues: candidates,
+      footworkState: this.currentFootworkState,
+      detectedStance: this.computeDetectedStance(),
+    };
+  }
+
+  private updateFootwork(
+    landmarks: readonly PoseLandmark[],
+    leftShoulder: PoseLandmark,
+    rightShoulder: PoseLandmark,
+    shoulderMidY: number,
+    shoulderWidth: number,
+    timestampMs: number,
+    activeNowMs: number,
+  ): CoachingCue[] {
+    const leftAnkle = landmarks[POSE_LANDMARK.LEFT_ANKLE];
+    const rightAnkle = landmarks[POSE_LANDMARK.RIGHT_ANKLE];
+
+    const anklesVisible =
+      isValidLandmark(leftAnkle, this.minVisibility) &&
+      isValidLandmark(rightAnkle, this.minVisibility) &&
+      leftAnkle.y > shoulderMidY + 0.15 * shoulderWidth &&
+      rightAnkle.y > shoulderMidY + 0.15 * shoulderWidth;
+
+    if (!anklesVisible) {
+      this.crossedCandidateActiveStartMs = null;
+      this.crossedCandidateSegmentId = null;
+      this.crossedActive = false;
+      this.flatFootedActive = false;
+      if (
+        this.lastFootworkTrackedActiveMs !== null &&
+        activeNowMs - this.lastFootworkTrackedActiveMs >
+          FOOTWORK_UNTRACKED_RESET_GAP_MS
+      ) {
+        this.flushFootworkSampleSegment();
+        this.footworkSamples = [];
+      }
+      this.currentFootworkState = 'untracked';
+      return [];
+    }
+
+    this.footworkTrackedFrames += 1;
+    this.lastFootworkTrackedActiveMs = activeNowMs;
+    const cues: CoachingCue[] = [];
+
+    // 1. Stance base & crossover detection
+    const leftHip = landmarks[POSE_LANDMARK.LEFT_HIP];
+    const rightHip = landmarks[POSE_LANDMARK.RIGHT_HIP];
+    const hipsValid =
+      isValidLandmark(leftHip, this.minVisibility) &&
+      isValidLandmark(rightHip, this.minVisibility) &&
+      Math.abs(leftHip.x - rightHip.x) >= 0.05 * shoulderWidth;
+
+    let orientationDx = 0;
+    if (hipsValid) {
+      orientationDx = leftHip.x - rightHip.x;
+    } else if (Math.abs(leftShoulder.x - rightShoulder.x) >= 0.05 * shoulderWidth) {
+      orientationDx = leftShoulder.x - rightShoulder.x;
+    }
+
+    const ankleSpreadNorm = Math.abs(leftAnkle.x - rightAnkle.x) / shoulderWidth;
+    const isCrossover =
+      orientationDx !== 0 &&
+      ((leftAnkle.x - rightAnkle.x) * Math.sign(orientationDx)) / shoulderWidth <
+        CROSSOVER_SPREAD_RATIO;
+    const isNarrow = ankleSpreadNorm < NARROW_BASE_SPREAD_RATIO;
+    const isUncrossedSolid = !isCrossover && !isNarrow;
+
+    if (isUncrossedSolid) {
+      this.solidBaseFrames += 1;
+      this.crossedCandidateActiveStartMs = null;
+      this.crossedCandidateSegmentId = null;
+      this.crossedActive = false;
+    } else {
+      if (
+        this.crossedCandidateActiveStartMs === null ||
+        this.crossedCandidateSegmentId !== this.trackingSegmentId
+      ) {
+        this.crossedCandidateActiveStartMs = activeNowMs;
+        this.crossedCandidateSegmentId = this.trackingSegmentId;
+      } else {
+        const durationMs = activeNowMs - this.crossedCandidateActiveStartMs;
+        if (durationMs >= this.crossedFeetDebounceMs) {
+          if (!this.crossedActive) {
+            this.crossedActive = true;
+            this.crossedFeetCount += 1;
+            this.crossedEpisodes.push({
+              activeOffsetMs: this.crossedCandidateActiveStartMs,
+              durationMs,
+              isCrossover,
+            });
+          } else if (this.crossedEpisodes.length > 0) {
+            const ep = this.crossedEpisodes[this.crossedEpisodes.length - 1];
+            ep.durationMs = durationMs;
+            ep.isCrossover = ep.isCrossover || isCrossover;
+          }
+          cues.push(
+            this.createCue(
+              'footwork',
+              'high',
+              'Do not cross your feet—keep a shoulder-width boxing base!',
+              timestampMs,
+              'crossed_feet',
+            ),
+          );
+        }
+      }
+    }
+
+    // 2. Stance inference from ankle z-stagger (negative z is closer to camera)
+    const deltaZ = leftAnkle.z - rightAnkle.z;
+    const zThreshold = STANCE_Z_STAGGER_RATIO * shoulderWidth;
+    if (deltaZ < -zThreshold) {
+      this.orthodoxFrames += 1;
+    } else if (deltaZ > zThreshold) {
+      this.southpawFrames += 1;
+    }
+
+    // 3. Rolling ankle mobility & flat-footed detection
+    this.footworkSamples.push({
+      activeOffsetMs: activeNowMs,
+      midX: (leftAnkle.x + rightAnkle.x) / 2,
+      midY: (leftAnkle.y + rightAnkle.y) / 2,
+      leftX: leftAnkle.x,
+      leftY: leftAnkle.y,
+      rightX: rightAnkle.x,
+      rightY: rightAnkle.y,
+      shoulderWidth,
+    });
+    const retentionCutoff = activeNowMs - (this.footworkWindowMs + 500);
+    while (
+      this.footworkSamples.length > 0 &&
+      this.footworkSamples[0].activeOffsetMs < retentionCutoff
+    ) {
+      this.footworkSamples.shift();
+    }
+
+    const windowSpanMs =
+      this.footworkSamples.length >= 2
+        ? this.footworkSamples[this.footworkSamples.length - 1].activeOffsetMs -
+          this.footworkSamples[0].activeOffsetMs
+        : 0;
+
+    if (
+      this.footworkSamples.length >= FOOTWORK_MIN_SAMPLES &&
+      windowSpanMs >= this.footworkWindowMs
+    ) {
+      const mobilityVariance = computeFootworkSampleVariance(this.footworkSamples);
+      this.latestFootworkVariance = mobilityVariance;
+      this.footworkVarianceSum += mobilityVariance;
+      this.footworkVarianceObservations += 1;
+
+      if (mobilityVariance < FLAT_FOOTED_VARIANCE_THRESHOLD) {
+        if (!this.flatFootedActive) {
+          this.flatFootedActive = true;
+          if (
+            this.lastFlatFootedEpisodeMs === null ||
+            activeNowMs - this.lastFlatFootedEpisodeMs >=
+              FLAT_FOOTED_EPISODE_COOLDOWN_MS
+          ) {
+            this.flatFootedCount += 1;
+            this.lastFlatFootedEpisodeMs = activeNowMs;
+            this.flatFootedRecords.push({
+              activeOffsetMs: activeNowMs,
+              durationMs: windowSpanMs,
+            });
+          }
+        } else if (
+          this.flatFootedRecords.length > 0 &&
+          this.lastFlatFootedEpisodeMs !== null
+        ) {
+          const rec = this.flatFootedRecords[this.flatFootedRecords.length - 1];
+          rec.durationMs = Math.max(
+            rec.durationMs,
+            activeNowMs - this.lastFlatFootedEpisodeMs + windowSpanMs,
+          );
+        }
+        cues.push(
+          this.createCue(
+            'footwork',
+            'medium',
+            'Stay light on the balls of your feet and keep moving!',
+            timestampMs,
+            'flat_footed',
+          ),
+        );
+      } else if (mobilityVariance >= FLAT_FOOTED_RECOVERY_THRESHOLD) {
+        this.flatFootedActive = false;
+      }
+    }
+
+    this.currentFootworkState = this.crossedActive
+      ? 'crossed'
+      : this.flatFootedActive
+        ? 'flat'
+        : 'balanced';
+
+    return cues;
+  }
+
+  private isFootworkTracked(
+    footworkTrackedPercent: number = this.computeFootworkTrackedPercent(),
+  ): boolean {
+    return (
+      footworkTrackedPercent >= FOOTWORK_MIN_TRACKED_PERCENT &&
+      this.footworkTrackedFrames >= FOOTWORK_MIN_TRACKED_FRAMES
+    );
+  }
+
+  private computeFootworkTrackedPercent(): number {
+    if (this.validFrames <= 0) {
+      return 0;
+    }
+    return roundMetric((this.footworkTrackedFrames / this.validFrames) * 100, 1);
+  }
+
+  private computeStanceBalancePercent(
+    footworkTrackedPercent: number = this.computeFootworkTrackedPercent(),
+  ): number {
+    if (!this.isFootworkTracked(footworkTrackedPercent)) {
+      return 100;
+    }
+    return roundMetric(
+      Math.max(
+        0,
+        Math.min(100, (this.solidBaseFrames / this.footworkTrackedFrames) * 100),
+      ),
+      1,
+    );
+  }
+
+  private computeFootworkRating(
+    footworkTrackedPercent: number,
+    stanceBalancePercent: number,
+  ): FootworkRating {
+    if (!this.isFootworkTracked(footworkTrackedPercent)) {
+      return 'untracked';
+    }
+    let totalVar = this.footworkVarianceSum;
+    let totalObs = this.footworkVarianceObservations;
+    if (this.footworkSamples.length >= 2) {
+      const currentSpanMs =
+        this.footworkSamples[this.footworkSamples.length - 1].activeOffsetMs -
+        this.footworkSamples[0].activeOffsetMs;
+      if (
+        currentSpanMs < this.footworkWindowMs &&
+        (this.footworkSamples.length >= 3 || currentSpanMs >= 500)
+      ) {
+        totalVar += computeFootworkSampleVariance(this.footworkSamples);
+        totalObs += 1;
+      }
+    }
+    const avgVariance =
+      totalObs > 0
+        ? totalVar / totalObs
+        : this.footworkSamples.length >= 2
+          ? computeFootworkSampleVariance(this.footworkSamples)
+          : this.latestFootworkVariance;
+
+    if (
+      avgVariance < FLAT_FOOTED_VARIANCE_THRESHOLD ||
+      (this.flatFootedCount > 0 && avgVariance < FLAT_FOOTED_RECOVERY_THRESHOLD)
+    ) {
+      return 'flat';
+    }
+    if (
+      avgVariance >= SHARP_FOOTWORK_VARIANCE_THRESHOLD &&
+      stanceBalancePercent >= 85
+    ) {
+      return 'sharp';
+    }
+    return 'active';
+  }
+
+  private computeDetectedStance(
+    trackedPercent: number = this.computeFootworkTrackedPercent(),
+  ): BoxingStance {
+    if (!this.isFootworkTracked(trackedPercent)) {
+      return 'unknown';
+    }
+    const staggeredFrames = this.orthodoxFrames + this.southpawFrames;
+    if (
+      staggeredFrames < STANCE_MIN_STAGGERED_FRAMES ||
+      staggeredFrames / this.footworkTrackedFrames < STANCE_MIN_STAGGER_RATIO
+    ) {
+      return 'unknown';
+    }
+    const orthoRatio = this.orthodoxFrames / staggeredFrames;
+    const southpawRatio = this.southpawFrames / staggeredFrames;
+    if (orthoRatio >= STANCE_DOMINANCE_THRESHOLD) {
+      return 'orthodox';
+    }
+    if (southpawRatio >= STANCE_DOMINANCE_THRESHOLD) {
+      return 'southpaw';
+    }
+    return 'switch';
   }
 
   private updateSingleShotStreak(exchange: PunchExchangeState): void {
@@ -1245,6 +1751,20 @@ export class BoxingAnalyzer {
         : roundMetric(this.latestHeadVariance, 5);
     const headMovementRating = classifyHeadMovement(headMovementVariance);
 
+    const footworkTrackedPercent = this.computeFootworkTrackedPercent();
+    const isFootworkTracked = this.isFootworkTracked(footworkTrackedPercent);
+    const stanceBalancePercent = isFootworkTracked
+      ? this.computeStanceBalancePercent(footworkTrackedPercent)
+      : 100;
+    const footworkRating = isFootworkTracked
+      ? this.computeFootworkRating(footworkTrackedPercent, stanceBalancePercent)
+      : 'untracked';
+    const detectedStance = isFootworkTracked
+      ? this.computeDetectedStance(footworkTrackedPercent)
+      : 'unknown';
+    const crossedFeetCount = isFootworkTracked ? this.crossedFeetCount : 0;
+    const flatFootedCount = isFootworkTracked ? this.flatFootedCount : 0;
+
     const keyMoments = this.buildKeyMoments({
       rawElapsedMs,
       hasMeasurableElapsed,
@@ -1259,6 +1779,7 @@ export class BoxingAnalyzer {
       evaluatedExchanges,
       postComboHeadMovementPercent,
       headMovementRating,
+      footworkRating,
     });
 
     return {
@@ -1295,6 +1816,12 @@ export class BoxingAnalyzer {
       finishPacePpm,
       postComboHeadMovementPercent,
       keyMoments,
+      footworkRating,
+      footworkTrackedPercent,
+      stanceBalancePercent,
+      crossedFeetCount,
+      flatFootedCount,
+      detectedStance,
     };
   }
 
@@ -1317,6 +1844,7 @@ export class BoxingAnalyzer {
     evaluatedExchanges: CompletedExchange[];
     postComboHeadMovementPercent: number;
     headMovementRating: HeadMovementRating;
+    footworkRating: FootworkRating;
   }): RoundKeyMoment[] {
     const primary: RoundKeyMoment[] = [];
     const secondary: RoundKeyMoment[] = [];
@@ -1447,6 +1975,36 @@ export class BoxingAnalyzer {
         type: 'static_head',
         detail: 'Head stayed static on the center line',
       });
+    }
+
+    // 6. Footwork habits (only when footwork was actually tracked)
+    if (input.footworkRating !== 'untracked') {
+      let addedPrimaryFootwork = false;
+      if (this.crossedEpisodes.length > 0) {
+        const longestCross = [...this.crossedEpisodes].sort(
+          (a, b) =>
+            b.durationMs - a.durationMs || a.activeOffsetMs - b.activeOffsetMs,
+        )[0];
+        primary.push({
+          timestampSec: roundMetric(longestCross.activeOffsetMs / 1000, 1),
+          type: 'footwork',
+          detail: `${longestCross.isCrossover ? 'Feet crossed' : 'Stance base narrowed'} (${this.crossedFeetCount}x, ${roundMetric(longestCross.durationMs / 1000, 1)}s)`,
+        });
+        addedPrimaryFootwork = true;
+      }
+      if (this.flatFootedRecords.length > 0) {
+        const firstFlat = this.flatFootedRecords[0];
+        const flatMoment: RoundKeyMoment = {
+          timestampSec: roundMetric(firstFlat.activeOffsetMs / 1000, 1),
+          type: 'footwork',
+          detail: `Flat-footed stretch with minimal ankle mobility (${this.flatFootedCount}x)`,
+        };
+        if (!addedPrimaryFootwork) {
+          primary.push(flatMoment);
+        } else {
+          secondary.push(flatMoment);
+        }
+      }
     }
 
     const selected = [...primary, ...secondary].slice(0, MAX_KEY_MOMENTS);

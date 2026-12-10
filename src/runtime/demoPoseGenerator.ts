@@ -18,6 +18,8 @@ const PUNCH_TOTAL_MS = PUNCH_EXTEND_MS + PUNCH_HOLD_MS + PUNCH_RETRACT_MS;
 
 const GUARD_DROP_START_MS = 7_900;
 const GUARD_DROP_END_MS = 9_300;
+const CROSSED_FEET_START_MS = 2_250;
+const CROSSED_FEET_END_MS = 3_050;
 
 const CHOREOGRAPHY_PUNCHES: readonly ScheduledPunch[] = [
   { startMs: 1_000, side: 'left' },
@@ -37,6 +39,24 @@ function lerp(a: number, b: number, t: number): number {
 
 function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));
+}
+
+function getWindowRampFactor(
+  cycleMs: number,
+  startMs: number,
+  endMs: number,
+  rampMs = 100,
+): number {
+  if (cycleMs < startMs || cycleMs > endMs) {
+    return 0;
+  }
+  if (cycleMs < startMs + rampMs) {
+    return clamp01((cycleMs - startMs) / rampMs);
+  }
+  if (cycleMs > endMs - rampMs) {
+    return clamp01((endMs - cycleMs) / rampMs);
+  }
+  return 1;
 }
 
 function getPunchExtensionFactor(cycleMs: number, side: PunchSide): number {
@@ -64,6 +84,7 @@ function getPunchExtensionFactor(cycleMs: number, side: PunchSide): number {
 /**
  * Deterministic synthetic 33-landmark shadowboxing generator for Demo Mode.
  * Produces alternating jabs/crosses, head slips, a realistic left guard drop (~8s),
+ * active orthodox footwork with a brief crossed-feet window (~2.3s–3.0s),
  * and a 5.6s lull (~11.2s–16.8s) so every live coaching cue and scorecard metric
  * can be exercised without a physical camera.
  */
@@ -75,13 +96,15 @@ export class DemoPoseGenerator {
     const bounceY = Math.sin((safeElapsed / 240) * Math.PI) * 0.008;
     const slipX = Math.sin((safeElapsed / 650) * Math.PI) * 0.032;
     const bobY = Math.cos((safeElapsed / 520) * Math.PI) * 0.012;
+    const footStepX = Math.sin((safeElapsed / 700) * Math.PI) * 0.038;
+    const footBounceY = Math.sin((safeElapsed / 240) * Math.PI) * 0.012;
 
-    const centerX = 0.5;
-    const shoulderY = 0.40 + bounceY;
+    const centerX = 0.5 + footStepX * 0.5;
+    const shoulderY = 0.36 + bounceY;
     const shoulderHalfSpan = 0.125;
 
     const noseX = centerX + slipX;
-    const noseY = 0.27 + bounceY + bobY;
+    const noseY = 0.24 + bounceY + bobY;
 
     const landmarks: PoseLandmark[] = Array.from({ length: 33 }, () => ({
       x: centerX,
@@ -136,16 +159,84 @@ export class DemoPoseGenerator {
     landmarks[POSE_LANDMARK.LEFT_SHOULDER] = leftShoulder;
     landmarks[POSE_LANDMARK.RIGHT_SHOULDER] = rightShoulder;
 
-    landmarks[POSE_LANDMARK.LEFT_HIP] = {
+    const leftHip: PoseLandmark = {
       x: centerX + 0.095,
-      y: 0.68 + bounceY * 0.5,
-      z: 0,
+      y: 0.58 + bounceY * 0.5,
+      z: -0.02,
       visibility: 0.99,
     };
-    landmarks[POSE_LANDMARK.RIGHT_HIP] = {
+    const rightHip: PoseLandmark = {
       x: centerX - 0.095,
-      y: 0.68 + bounceY * 0.5,
-      z: 0,
+      y: 0.58 + bounceY * 0.5,
+      z: 0.02,
+      visibility: 0.99,
+    };
+    landmarks[POSE_LANDMARK.LEFT_HIP] = leftHip;
+    landmarks[POSE_LANDMARK.RIGHT_HIP] = rightHip;
+
+    // Lower body: bouncing orthodox stance with lateral shifts + brief crossed-feet window
+    const crossFactor = getWindowRampFactor(
+      cycleMs,
+      CROSSED_FEET_START_MS,
+      CROSSED_FEET_END_MS,
+      100,
+    );
+    const normalLeftAnkleX = centerX + 0.115 + footStepX * 0.7;
+    const normalRightAnkleX = centerX - 0.115 + footStepX * 0.5;
+    const leftAnkleX = lerp(normalLeftAnkleX, centerX - 0.045, crossFactor);
+    const rightAnkleX = lerp(normalRightAnkleX, centerX + 0.045, crossFactor);
+    const leftAnkleY = 0.86 + footBounceY * 0.5;
+    const rightAnkleY = 0.87 - footBounceY * 0.5;
+
+    const leftAnkle: PoseLandmark = {
+      x: leftAnkleX,
+      y: leftAnkleY,
+      z: -0.09,
+      visibility: 0.99,
+    };
+    const rightAnkle: PoseLandmark = {
+      x: rightAnkleX,
+      y: rightAnkleY,
+      z: 0.07,
+      visibility: 0.99,
+    };
+
+    landmarks[POSE_LANDMARK.LEFT_KNEE] = {
+      x: lerp(leftHip.x, leftAnkle.x, 0.52) + 0.015,
+      y: lerp(leftHip.y, leftAnkle.y, 0.52),
+      z: -0.055,
+      visibility: 0.99,
+    };
+    landmarks[POSE_LANDMARK.RIGHT_KNEE] = {
+      x: lerp(rightHip.x, rightAnkle.x, 0.52) - 0.015,
+      y: lerp(rightHip.y, rightAnkle.y, 0.52),
+      z: 0.045,
+      visibility: 0.99,
+    };
+    landmarks[POSE_LANDMARK.LEFT_ANKLE] = leftAnkle;
+    landmarks[POSE_LANDMARK.RIGHT_ANKLE] = rightAnkle;
+    landmarks[POSE_LANDMARK.LEFT_HEEL] = {
+      x: leftAnkle.x - 0.01,
+      y: leftAnkle.y + 0.02,
+      z: -0.07,
+      visibility: 0.99,
+    };
+    landmarks[POSE_LANDMARK.RIGHT_HEEL] = {
+      x: rightAnkle.x - 0.01,
+      y: rightAnkle.y + 0.02,
+      z: 0.09,
+      visibility: 0.99,
+    };
+    landmarks[POSE_LANDMARK.LEFT_FOOT_INDEX] = {
+      x: leftAnkle.x + 0.03,
+      y: leftAnkle.y + 0.03,
+      z: -0.14,
+      visibility: 0.99,
+    };
+    landmarks[POSE_LANDMARK.RIGHT_FOOT_INDEX] = {
+      x: rightAnkle.x + 0.02,
+      y: rightAnkle.y + 0.03,
+      z: 0.02,
       visibility: 0.99,
     };
 
@@ -233,7 +324,7 @@ export function renderDemoBoxerScene(
   // Ring rope reference lines
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.06)';
   ctx.lineWidth = 2;
-  for (const ratio of [0.32, 0.52, 0.72]) {
+  for (const ratio of [0.28, 0.48, 0.68]) {
     ctx.beginPath();
     ctx.moveTo(0, height * ratio);
     ctx.lineTo(width, height * ratio);
@@ -248,6 +339,35 @@ export function renderDemoBoxerScene(
 
   if (!nose || !ls || !rs || !lh || !rh) {
     return;
+  }
+
+  // Lower-body silhouette legs (behind torso)
+  const lk = landmarks[POSE_LANDMARK.LEFT_KNEE];
+  const rk = landmarks[POSE_LANDMARK.RIGHT_KNEE];
+  const la = landmarks[POSE_LANDMARK.LEFT_ANKLE];
+  const ra = landmarks[POSE_LANDMARK.RIGHT_ANKLE];
+  const lf = landmarks[POSE_LANDMARK.LEFT_FOOT_INDEX];
+  const rf = landmarks[POSE_LANDMARK.RIGHT_FOOT_INDEX];
+
+  if (lk && rk && la && ra) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#1e2530';
+    ctx.lineWidth = 14;
+    for (const [hip, knee, ankle, foot] of [
+      [lh, lk, la, lf],
+      [rh, rk, ra, rf],
+    ] as const) {
+      ctx.beginPath();
+      ctx.moveTo((1 - hip.x) * width, hip.y * height);
+      ctx.lineTo((1 - knee.x) * width, knee.y * height);
+      ctx.lineTo((1 - ankle.x) * width, ankle.y * height);
+      if (foot) {
+        ctx.lineTo((1 - foot.x) * width, foot.y * height);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   // Torso polygon

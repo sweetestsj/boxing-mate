@@ -9,11 +9,12 @@ export const DEFAULT_PER_ISSUE_COOLDOWN_MS = 12_000;
 
 export const CUE_CATEGORY_RANK: Readonly<Record<CueCategory, number>> =
   Object.freeze({
-    pacing: 5,
-    guard: 4,
-    lull: 3,
-    head_movement: 2,
-    positive: 1,
+    pacing: 100,
+    guard: 80,
+    footwork: 65,
+    lull: 60,
+    head_movement: 50,
+    positive: 20,
   });
 
 export interface CueSchedulerOptions {

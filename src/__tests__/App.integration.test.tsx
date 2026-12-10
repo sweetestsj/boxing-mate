@@ -109,15 +109,25 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     });
     expect(bellStartSpy).toHaveBeenCalledTimes(1);
     expect(screen.getByText('ACTIVE')).toBeInTheDocument();
+    expect(screen.getByLabelText('Footwork status')).toHaveTextContent('BASE OK');
 
-    // Advance 9.5 seconds of active Demo Mode choreography -> punches + guard drop cue!
+    // Advance into Demo Mode crossed-feet window (2.25s..3.05s) -> HUD shows FEET CROSSED
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(9500);
+      await vi.advanceTimersByTimeAsync(2800);
     });
+    expect(screen.getByLabelText('Footwork status')).toHaveTextContent(
+      'FEET CROSSED',
+    );
+
+    // Advance past 9.5 seconds total of active Demo Mode choreography -> base recovers + punches + guard drop cue!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6700);
+    });
+    expect(screen.getByLabelText('Footwork status')).toHaveTextContent('BASE OK');
 
     const telemetryContainer = screen.getByLabelText('Live telemetry');
     expect(telemetryContainer).not.toHaveTextContent('Punches0');
-    expect(spokenTexts.length).toBeGreaterThanOrEqual(1);
+    expect(spokenTexts.length).toBeGreaterThanOrEqual(2);
 
     // Pause and verify active state pauses cleanly, then Resume
     fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
@@ -144,7 +154,11 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     const dialog = screen.getByRole('dialog');
     expect(dialog).toBeInTheDocument();
     expect(screen.getByText('Cornerman Breakdown')).toBeInTheDocument();
-    expect(screen.getByLabelText('Round scorecard')).toBeInTheDocument();
+    const scorecardEl = screen.getByLabelText('Round scorecard');
+    expect(scorecardEl).toBeInTheDocument();
+    expect(scorecardEl).toHaveTextContent('Footwork');
+    expect(scorecardEl).toHaveTextContent('Orthodox');
+    expect(scorecardEl).toHaveTextContent('% balance');
     expect(screen.getByText('What Worked')).toBeInTheDocument();
     expect(screen.getByText('Next Round Focus')).toBeInTheDocument();
     // Auto-spoke summary breakdown
@@ -154,6 +168,9 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Next Round' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.getByLabelText('Round timer')).toHaveTextContent('01:00');
+    expect(screen.getByLabelText('Footwork status')).toHaveTextContent(
+      'FEET OUT OF FRAME',
+    );
     expect(
       screen.getByRole('button', { name: 'Start Round' }),
     ).toBeInTheDocument();
@@ -716,5 +733,32 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     );
     expect(screen.getByLabelText('Round timer')).toHaveTextContent('10:00');
     expect(secSelect).toHaveValue('0');
+  });
+
+  it('displays "Feet out of frame" in SummaryModal and FEET OUT OF FRAME in HUD when ankles were not tracked', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new Error('Offline'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Camera mode without frames -> untracked footwork
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByLabelText('Footwork status')).toHaveTextContent(
+      'FEET OUT OF FRAME',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'End Round' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    const scorecard = screen.getByLabelText('Round scorecard');
+    expect(scorecard).toHaveTextContent('Footwork');
+    expect(scorecard).toHaveTextContent('Feet out of frame');
   });
 });

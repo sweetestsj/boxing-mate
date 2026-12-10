@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BoxingAnalyzer } from '../../core/analyzer';
 import { POSE_LANDMARK } from '../../core/types';
-import { DemoPoseGenerator } from '../demoPoseGenerator';
+import { DemoPoseGenerator, renderDemoBoxerScene } from '../demoPoseGenerator';
 import {
   PoseTracker,
   drawPoseOverlay,
@@ -572,16 +572,24 @@ describe('RoundRecorder', () => {
 });
 
 describe('DemoPoseGenerator & BoxingAnalyzer integration', () => {
-  it('generates deterministic 33-landmark choreography producing punches, guard drop, and lull', () => {
+  it('generates deterministic 33-landmark choreography producing punches, guard drop, footwork cues, and lull', () => {
     const generator = new DemoPoseGenerator();
     const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
 
     const seenCueCategories = new Set<string>();
+    const seenFootworkStates = new Set<string>();
     for (let t = 0; t <= 17_500; t += 100) {
       const frame = generator.generateFrame(t, t);
       expect(frame.landmarks).toHaveLength(33);
-      const cues = analyzer.processFrame(frame);
-      for (const cue of cues) {
+      expect(frame.landmarks[POSE_LANDMARK.LEFT_ANKLE].y).toBeGreaterThan(
+        frame.landmarks[POSE_LANDMARK.LEFT_HIP].y,
+      );
+      expect(frame.landmarks[POSE_LANDMARK.RIGHT_ANKLE].y).toBeGreaterThan(
+        frame.landmarks[POSE_LANDMARK.RIGHT_HIP].y,
+      );
+      const res = analyzer.analyzeFrame(frame);
+      seenFootworkStates.add(res.footworkState);
+      for (const cue of res.cues) {
         seenCueCategories.add(cue.category);
       }
     }
@@ -592,13 +600,44 @@ describe('DemoPoseGenerator & BoxingAnalyzer integration', () => {
     expect(telemetry.rightPunches).toBeGreaterThan(0);
     expect(telemetry.guardDropCount).toBeGreaterThanOrEqual(1);
     expect(telemetry.lullCount).toBeGreaterThanOrEqual(1);
+    expect(telemetry.crossedFeetCount).toBeGreaterThanOrEqual(1);
+    expect(telemetry.detectedStance).toBe('orthodox');
+    expect(telemetry.footworkRating).not.toBe('untracked');
+    expect(telemetry.footworkTrackedPercent).toBe(100);
     expect(seenCueCategories.has('guard')).toBe(true);
     expect(seenCueCategories.has('lull')).toBe(true);
+    expect(seenCueCategories.has('footwork')).toBe(true);
+    expect(seenFootworkStates.has('balanced')).toBe(true);
+    expect(seenFootworkStates.has('crossed')).toBe(true);
+
+    // renderDemoBoxerScene draws torso, head, and lower-body leg silhouettes cleanly
+    const sceneStrokes: number[] = [];
+    const demoCtx = {
+      clearRect: () => {},
+      fillRect: () => {},
+      save: () => {},
+      restore: () => {},
+      beginPath: () => {},
+      moveTo: () => {},
+      lineTo: () => {},
+      closePath: () => {},
+      stroke: () => sceneStrokes.push(1),
+      fill: () => {},
+      arc: () => {},
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      lineCap: 'butt',
+    } as unknown as CanvasRenderingContext2D;
+    const sampleFrame = generator.generateFrame(0, 500);
+    renderDemoBoxerScene(demoCtx, sampleFrame.landmarks, 360, 480);
+    // 3 ring ropes + 2 legs + torso + head = 7 stroke calls
+    expect(sceneStrokes.length).toBeGreaterThanOrEqual(7);
   });
 });
 
 describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
-  it('initializes landmarker, ignores non-monotonic frames, handles errors, and draws skeleton overlay', async () => {
+  it('initializes landmarker, ignores non-monotonic frames, handles errors, and draws upper + lower-body skeleton overlay', async () => {
     let closed = false;
     const fakeLandmarker: PoseLandmarkerLike = {
       detectForVideo() {
@@ -640,8 +679,9 @@ describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
     expect(tracker.detectVideoFrame(fakeVideo, 100)).toBeNull();
     expect(tracker.detectVideoFrame(fakeVideo, 50)).toBeNull();
 
-    // Draw overlay onto fake 2d context
+    // Draw overlay onto fake 2d context (including without setLineDash)
     const ops: string[] = [];
+    let strokeCount = 0;
     const fakeCtx = {
       clearRect: () => ops.push('clear'),
       save: () => ops.push('save'),
@@ -649,7 +689,10 @@ describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
       beginPath: () => {},
       moveTo: () => {},
       lineTo: () => {},
-      stroke: () => ops.push('stroke'),
+      stroke: () => {
+        ops.push('stroke');
+        strokeCount += 1;
+      },
       arc: () => {},
       fill: () => ops.push('fill'),
       strokeStyle: '',
@@ -663,7 +706,17 @@ describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
       expect(ops).toContain('clear');
       expect(ops).toContain('stroke');
       expect(ops).toContain('fill');
+      // 8 upper connections + 4 lower connections + 1 ankle base line = 13 strokes
+      expect(strokeCount).toBe(13);
       expect(frame.landmarks[POSE_LANDMARK.NOSE]).toBeDefined();
+
+      // When lower-body landmarks are hidden (< 0.35), only upper-body connections (8) are drawn
+      strokeCount = 0;
+      const waistUp = frame.landmarks.map((lm, idx) =>
+        idx >= POSE_LANDMARK.LEFT_KNEE ? { ...lm, visibility: 0.1 } : lm,
+      );
+      drawPoseOverlay(fakeCtx, waistUp, 360, 480, true);
+      expect(strokeCount).toBe(8);
     }
 
     tracker.dispose();

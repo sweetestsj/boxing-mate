@@ -459,8 +459,15 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       midPacePpm: 28,
       finishPacePpm: 40,
       postComboHeadMovementPercent: 75,
+      footworkRating: 'active',
+      footworkTrackedPercent: 95,
+      stanceBalancePercent: 88,
+      crossedFeetCount: 1,
+      flatFootedCount: 0,
+      detectedStance: 'orthodox',
       keyMoments: [
         { timestampSec: 12.5, type: 'flurry', detail: '3-punch flurry (2L/1R)' },
+        { timestampSec: 22, type: 'footwork', detail: 'Feet crossed (1x, 0.6s)' },
         { timestampSec: 34, type: 'guard_habit', detail: 'Right hand dropped while throwing left (2x)' },
       ],
     });
@@ -489,6 +496,7 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(systemText).toContain('NEVER use generic filler or clichés');
     expect(systemText).toContain('keyMoments');
     expect(systemText).toContain('counter risk');
+    expect(systemText).toContain('footworkRating');
 
     const userText = sentPayload.contents?.[0]?.parts?.[0]?.text ?? '{}';
     const parsedUserPayload = JSON.parse(userText) as Record<string, unknown>;
@@ -498,7 +506,15 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       avgComboLength: 2.5,
       singleShotRatio: 0.25,
     });
-    expect(parsedUserPayload.keyMoments).toHaveLength(2);
+    expect(parsedUserPayload.footworkAndStance).toEqual({
+      footworkRating: 'active',
+      footworkTrackedPercent: 95,
+      stanceBalancePercent: 88,
+      crossedFeetCount: 1,
+      flatFootedCount: 0,
+      detectedStance: 'orthodox',
+    });
+    expect(parsedUserPayload.keyMoments).toHaveLength(3);
 
     const summary = (await res.json()) as CornermanSummary;
     expect(summary.source).toBe('llm');
@@ -509,6 +525,9 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(summary.scorecard.totalPunches).toBe(90);
     expect(summary.scorecard.leftPunches).toBe(50);
     expect(summary.scorecard.rightPunches).toBe(40);
+    expect(summary.scorecard.footworkRating).toBe('active');
+    expect(summary.scorecard.stanceBalancePercent).toBe(88);
+    expect(summary.scorecard.detectedStance).toBe('orthodox');
     expect(summary.scorecard.grade).not.toBe('F');
   });
 
@@ -918,6 +937,14 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
               issueKey: 'left_guard_drop',
               bypassGlobalCooldown: false,
             },
+            {
+              id: 'cue-2',
+              category: 'footwork',
+              priority: 'high',
+              text: 'Do not cross your feet!',
+              timestampMs: 3200,
+              issueKey: 'crossed_feet',
+            },
           ],
           comboCount: 3,
           longestCombo: 4,
@@ -931,11 +958,22 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
           midPacePpm: 28,
           finishPacePpm: 36,
           postComboHeadMovementPercent: 65,
+          footworkRating: 'sharp',
+          footworkTrackedPercent: 98.5,
+          stanceBalancePercent: 94.2,
+          crossedFeetCount: 1,
+          flatFootedCount: 0,
+          detectedStance: 'southpaw',
           keyMoments: [
             {
               timestampSec: 10.5,
               type: 'flurry',
               detail: '4-punch flurry (2L/2R)',
+            },
+            {
+              timestampSec: 18,
+              type: 'footwork',
+              detail: 'Feet crossed (1x, 0.5s)',
             },
             {
               timestampSec: 60,
@@ -947,6 +985,10 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       }),
     });
     expect(validWithEvents.status).toBe(200);
+    const validWithEventsBody = (await validWithEvents.json()) as CornermanSummary;
+    expect(validWithEventsBody.scorecard.footworkRating).toBe('sharp');
+    expect(validWithEventsBody.scorecard.stanceBalancePercent).toBe(94.2);
+    expect(validWithEventsBody.scorecard.detectedStance).toBe('southpaw');
 
     // Invalid / out-of-range enriched telemetry fields and malformed keyMoments -> 400
     for (const badEnriched of [
@@ -957,6 +999,14 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       { ...makeTelemetry(), openingPacePpm: 10_001 },
       { ...makeTelemetry(), guardDropsWhilePunching: 100_001 },
       { ...makeTelemetry(), dominantGuardDropSide: 'center' },
+      { ...makeTelemetry(), footworkRating: 'elite' },
+      { ...makeTelemetry(), detectedStance: 'square' },
+      { ...makeTelemetry(), footworkTrackedPercent: 101 },
+      { ...makeTelemetry(), footworkTrackedPercent: -1 },
+      { ...makeTelemetry(), stanceBalancePercent: 105 },
+      { ...makeTelemetry(), crossedFeetCount: -1 },
+      { ...makeTelemetry(), crossedFeetCount: 100_001 },
+      { ...makeTelemetry(), flatFootedCount: 100_001 },
       { ...makeTelemetry(), keyMoments: 'not-an-array' },
       {
         ...makeTelemetry(),
@@ -1045,6 +1095,107 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       }),
     });
     expect(shortRes.status).toBe(200);
+
+    // Real full-body BoxingAnalyzer telemetry with footwork cues & keyMoments is accepted with 200
+    const footAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 30 });
+    for (let i = 0; i < 6; i += 1) {
+      const t = i * 200;
+      const lms = makeShortLandmarks(false);
+      lms[23] = { x: 0.59, y: 0.68, z: 0, visibility: 1 };
+      lms[24] = { x: 0.41, y: 0.68, z: 0, visibility: 1 };
+      lms[27] = { x: i >= 2 ? 0.45 : 0.61, y: 0.94, z: -0.09, visibility: 1 };
+      lms[28] = { x: i >= 2 ? 0.55 : 0.39, y: 0.94, z: 0.08, visibility: 1 };
+      const cues = footAnalyzer.processFrame({ timestampMs: t, landmarks: lms });
+      for (const c of cues) {
+        footAnalyzer.recordCueDelivered(c);
+      }
+    }
+    const footTelemetry = footAnalyzer.getTelemetry(1000);
+    expect(footTelemetry.crossedFeetCount).toBe(1);
+    expect(footTelemetry.detectedStance).toBe('orthodox');
+    const footRes = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: footTelemetry,
+      }),
+    });
+    expect(footRes.status).toBe(200);
+    const footSummary = (await footRes.json()) as CornermanSummary;
+    expect(footSummary.scorecard.detectedStance).toBe('orthodox');
+    expect(footSummary.scorecard.stanceBalancePercent).toBeLessThan(100);
+
+    // Contradictory untracked telemetry sent to /api/summary never leaks dirty footwork metrics into LLM prompt or scorecard
+    const llmPromptBodies: string[] = [];
+    const untrackedGuardServer = await startServer({
+      config: {
+        llmProvider: 'openai',
+        openaiApiKey: 'sk-test-untracked',
+      },
+      fetch: async (_url, init) => {
+        llmPromptBodies.push(init?.body ?? '{}');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    headline: 'Solid Upper-Body Work',
+                    spokenText: 'Clean three minute round totaling 90 punches with tight guard.',
+                    strengths: ['Consistent jab'],
+                    improvements: ['Add head slips'],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      },
+    });
+    const dirtyUntrackedRes = await fetch(`${untrackedGuardServer.baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: {
+          ...makeTelemetry(),
+          footworkRating: 'untracked',
+          footworkTrackedPercent: 2,
+          stanceBalancePercent: 0,
+          crossedFeetCount: 1,
+          flatFootedCount: 1,
+          detectedStance: 'orthodox',
+          keyMoments: [{ timestampSec: 19.6, type: 'footwork', detail: 'Feet crossed (1x)' }],
+        },
+      }),
+    });
+    expect(dirtyUntrackedRes.status).toBe(200);
+    const dirtyUntrackedSummary = (await dirtyUntrackedRes.json()) as CornermanSummary;
+    expect(dirtyUntrackedSummary.scorecard.footworkRating).toBe('untracked');
+    expect(dirtyUntrackedSummary.scorecard.stanceBalancePercent).toBe(100);
+    expect(dirtyUntrackedSummary.scorecard.detectedStance).toBe('unknown');
+
+    const sentOpenAiReq = JSON.parse(llmPromptBodies[0] ?? '{}') as {
+      messages?: Array<{ role?: string; content?: string }>;
+    };
+    const sentUserPrompt = JSON.parse(
+      sentOpenAiReq.messages?.[1]?.content ?? '{}',
+    ) as {
+      footworkAndStance?: Record<string, unknown>;
+      keyMoments?: Array<{ type?: string }>;
+    };
+    expect(sentUserPrompt.footworkAndStance).toEqual({
+      footworkRating: 'untracked',
+      footworkTrackedPercent: 0,
+      stanceBalancePercent: 100,
+      crossedFeetCount: 0,
+      flatFootedCount: 0,
+      detectedStance: 'unknown',
+    });
+    expect(sentUserPrompt.keyMoments).toEqual([]);
 
     // Unsupported method
     const res405 = await fetch(`${baseUrl}/api/summary`, { method: 'GET' });

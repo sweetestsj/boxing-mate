@@ -90,10 +90,15 @@ describe('VOICE_PERSONAS & formatCueForPersona', () => {
       'single_shots',
       'guard_drop_punching',
       'post_combo_head',
+      'crossed_feet',
+      'flat_footed',
     ]) {
       const cue: CoachingCue = {
         id: `k-${issueKey}`,
-        category: 'guard',
+        category:
+          issueKey === 'crossed_feet' || issueKey === 'flat_footed'
+            ? 'footwork'
+            : 'guard',
         priority: 'high',
         text: 'Fallback text',
         timestampMs: 3000,
@@ -104,6 +109,9 @@ describe('VOICE_PERSONAS & formatCueForPersona', () => {
       );
       expect(variants.has('Fallback text')).toBe(false);
       expect(variants.size).toBe(VOICE_PERSONA_IDS.length);
+      for (const text of variants) {
+        expect(text.length).toBeLessThanOrEqual(160);
+      }
     }
   });
 });

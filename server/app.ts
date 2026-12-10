@@ -6,12 +6,14 @@ import {
   MAX_ROUND_DURATION_SECONDS,
   MIN_ROUND_DURATION_SECONDS,
   VOICE_PERSONA_IDS,
+  type BoxingStance,
   type CoachingCue,
   type CornermanSummary,
   type CueCategory,
   type CuePriority,
   type DominantGuardDropSide,
   type FetchLike,
+  type FootworkRating,
   type GuardDropEvent,
   type HeadMovementRating,
   type PunchEvent,
@@ -101,10 +103,24 @@ const KEY_MOMENT_TYPES: ReadonlySet<RoundKeyMomentType> = new Set([
   'guard_habit',
   'strong_finish',
   'static_head',
+  'footwork',
+]);
+const FOOTWORK_RATINGS: ReadonlySet<FootworkRating> = new Set([
+  'untracked',
+  'flat',
+  'active',
+  'sharp',
+]);
+const BOXING_STANCES: ReadonlySet<BoxingStance> = new Set([
+  'orthodox',
+  'southpaw',
+  'switch',
+  'unknown',
 ]);
 const CUE_CATEGORIES: ReadonlySet<CueCategory> = new Set([
   'pacing',
   'guard',
+  'footwork',
   'lull',
   'head_movement',
   'positive',
@@ -570,6 +586,30 @@ function validateSummaryRequest(
     0,
     100,
   );
+  const footworkTrackedPercent = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'footworkTrackedPercent',
+    0,
+    100,
+  );
+  const stanceBalancePercent = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'stanceBalancePercent',
+    0,
+    100,
+  );
+  const crossedFeetCount = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'crossedFeetCount',
+    0,
+    MAX_COUNT,
+  );
+  const flatFootedCount = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'flatFootedCount',
+    0,
+    MAX_COUNT,
+  );
 
   if (
     !elapsedSeconds.ok ||
@@ -597,7 +637,11 @@ function validateSummaryRequest(
     !openingPacePpm.ok ||
     !midPacePpm.ok ||
     !finishPacePpm.ok ||
-    !postComboHeadMovementPercent.ok
+    !postComboHeadMovementPercent.ok ||
+    !footworkTrackedPercent.ok ||
+    !stanceBalancePercent.ok ||
+    !crossedFeetCount.ok ||
+    !flatFootedCount.ok
   ) {
     return { ok: false, error: 'Invalid or out-of-range numeric field in telemetry.' };
   }
@@ -629,6 +673,30 @@ function validateSummaryRequest(
       return { ok: false, error: 'Invalid telemetry.dominantGuardDropSide.' };
     }
     dominantGuardDropSide = rawDominantGuardDropSide as DominantGuardDropSide;
+  }
+
+  const rawFootworkRating = getOwn(rawTelemetry, 'footworkRating');
+  let footworkRating: FootworkRating | undefined;
+  if (rawFootworkRating !== undefined) {
+    if (
+      typeof rawFootworkRating !== 'string' ||
+      !FOOTWORK_RATINGS.has(rawFootworkRating as FootworkRating)
+    ) {
+      return { ok: false, error: 'Invalid telemetry.footworkRating.' };
+    }
+    footworkRating = rawFootworkRating as FootworkRating;
+  }
+
+  const rawDetectedStance = getOwn(rawTelemetry, 'detectedStance');
+  let detectedStance: BoxingStance | undefined;
+  if (rawDetectedStance !== undefined) {
+    if (
+      typeof rawDetectedStance !== 'string' ||
+      !BOXING_STANCES.has(rawDetectedStance as BoxingStance)
+    ) {
+      return { ok: false, error: 'Invalid telemetry.detectedStance.' };
+    }
+    detectedStance = rawDetectedStance as BoxingStance;
   }
 
   const punchEvents = readOptionalValidatedArray(
@@ -714,6 +782,24 @@ function validateSummaryRequest(
   }
   if (postComboHeadMovementPercent.value !== undefined) {
     telemetry.postComboHeadMovementPercent = postComboHeadMovementPercent.value;
+  }
+  if (footworkRating !== undefined) {
+    telemetry.footworkRating = footworkRating;
+  }
+  if (footworkTrackedPercent.value !== undefined) {
+    telemetry.footworkTrackedPercent = footworkTrackedPercent.value;
+  }
+  if (stanceBalancePercent.value !== undefined) {
+    telemetry.stanceBalancePercent = stanceBalancePercent.value;
+  }
+  if (crossedFeetCount.value !== undefined) {
+    telemetry.crossedFeetCount = crossedFeetCount.value;
+  }
+  if (flatFootedCount.value !== undefined) {
+    telemetry.flatFootedCount = flatFootedCount.value;
+  }
+  if (detectedStance !== undefined) {
+    telemetry.detectedStance = detectedStance;
   }
   if (hasKeyMoments) telemetry.keyMoments = keyMoments.value;
 
