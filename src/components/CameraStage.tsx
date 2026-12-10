@@ -1,5 +1,5 @@
 import type { ChangeEvent, RefObject } from 'react';
-import type { RoundPhase } from '../core/types';
+import type { FootworkLiveState, RoundPhase } from '../core/types';
 
 export type SourceMode = 'camera' | 'demo' | 'replay';
 
@@ -15,6 +15,7 @@ export interface CameraStageProps {
   rightPunches: number;
   totalPunches: number;
   guardAlert: boolean;
+  footworkState?: FootworkLiveState;
   activeCueText: string | null;
   isRecording: boolean;
   wakeLockActive: boolean;
@@ -34,6 +35,20 @@ const PHASE_LABELS: Record<RoundPhase, string> = {
   ended: 'ROUND OVER',
 };
 
+const FOOTWORK_LABELS: Record<FootworkLiveState, string> = {
+  balanced: 'BASE OK',
+  crossed: 'FEET CROSSED',
+  flat: 'MOVE FEET',
+  untracked: 'FEET OUT OF FRAME',
+};
+
+const FOOTWORK_PILL_CLASSES: Record<FootworkLiveState, string> = {
+  balanced: 'footwork-pill-ok',
+  crossed: 'footwork-pill-alert',
+  flat: 'footwork-pill-warn',
+  untracked: 'footwork-pill-muted',
+};
+
 export function CameraStage({
   sourceMode,
   onSourceModeChange,
@@ -46,6 +61,7 @@ export function CameraStage({
   rightPunches,
   totalPunches,
   guardAlert,
+  footworkState = 'untracked',
   activeCueText,
   isRecording,
   wakeLockActive,
@@ -211,10 +227,18 @@ export function CameraStage({
             <span className="hud-stat-label">R</span>
             <span className="hud-stat-value tabular">{rightPunches}</span>
           </div>
-          <div
-            className={`guard-pill ${guardAlert ? 'guard-pill-alert' : 'guard-pill-ok'}`}
-          >
-            {guardAlert ? 'Hands Up!' : 'Guard Tight'}
+          <div className="hud-status-pills">
+            <div
+              className={`guard-pill ${guardAlert ? 'guard-pill-alert' : 'guard-pill-ok'}`}
+            >
+              {guardAlert ? 'Hands Up!' : 'Guard Tight'}
+            </div>
+            <div
+              className={`footwork-pill ${FOOTWORK_PILL_CLASSES[footworkState]}`}
+              aria-label="Footwork status"
+            >
+              {FOOTWORK_LABELS[footworkState]}
+            </div>
           </div>
         </div>
       </div>

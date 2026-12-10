@@ -161,7 +161,8 @@ function buildPrompts(
     '{"headline": string, "spokenText": string, "strengths": string[], "improvements": string[]}',
     'Rules:',
     '- NEVER use generic filler or clichés such as "good job overall", "keep working hard", "nice effort", or "great round".',
-    '- ALWAYS cite 2-3 concrete numbers, timestamps from keyMoments, or specific habits from the round (combo counts/lengths, single-shot ratio, which hand dropped while punching, late-round fatigue drops, 3-phase opening/mid/finish PPM, post-combo head exit %).',
+    '- ALWAYS cite 2-3 concrete numbers, timestamps from keyMoments, or specific habits from the round (combo counts/lengths, single-shot ratio, which hand dropped while punching, late-round fatigue drops, 3-phase opening/mid/finish PPM, post-combo head exit %, and footwork stance/balance when footworkRating is not "untracked").',
+    '- When footworkAndStance.footworkRating is "untracked", NEVER invent footwork criticism (feet were out of frame); when tracked, reference crossedFeetCount, flatFootedCount, stanceBalancePercent, or detectedStance accurately.',
     '- Name the exact boxing counter risk when diagnosing a defensive flaw (for example, dropping the right hand on the jab exposes the chin to a counter left hook).',
     '- Prescribe 1 crisp, drillable next-round adjustment in the persona authentic voice.',
     '- Reference ONLY exact numbers provided without inventing unrecorded punches or stats.',
@@ -198,6 +199,14 @@ function buildPrompts(
       lateRoundGuardDrops: telemetry.lateRoundGuardDrops ?? 0,
       headMovementVariance: telemetry.headMovementVariance,
       postComboHeadMovementPercent: telemetry.postComboHeadMovementPercent ?? 0,
+    },
+    footworkAndStance: {
+      footworkRating: telemetry.footworkRating ?? 'untracked',
+      footworkTrackedPercent: telemetry.footworkTrackedPercent ?? 0,
+      stanceBalancePercent: telemetry.stanceBalancePercent ?? 100,
+      crossedFeetCount: telemetry.crossedFeetCount ?? 0,
+      flatFootedCount: telemetry.flatFootedCount ?? 0,
+      detectedStance: telemetry.detectedStance ?? 'unknown',
     },
     keyMoments: Array.isArray(telemetry.keyMoments)
       ? telemetry.keyMoments.slice(0, MAX_KEY_MOMENTS)

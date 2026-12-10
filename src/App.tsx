@@ -20,6 +20,7 @@ import {
   normalizeRoundDurationSeconds,
   type CoachingCue,
   type CornermanSummary,
+  type FootworkLiveState,
   type PoseFrame,
   type RoundDurationSeconds,
   type RoundPhase,
@@ -136,6 +137,7 @@ interface HudState {
   rightPunches: number;
   totalPunches: number;
   guardAlert: boolean;
+  footworkState: FootworkLiveState;
   activeCueText: string | null;
   isRecording: boolean;
   wakeLockActive: boolean;
@@ -289,6 +291,7 @@ function isHudEqual(a: HudState, b: HudState): boolean {
     a.rightPunches === b.rightPunches &&
     a.totalPunches === b.totalPunches &&
     a.guardAlert === b.guardAlert &&
+    a.footworkState === b.footworkState &&
     a.activeCueText === b.activeCueText &&
     a.isRecording === b.isRecording &&
     a.wakeLockActive === b.wakeLockActive
@@ -334,6 +337,7 @@ export function App({
     rightPunches: 0,
     totalPunches: 0,
     guardAlert: false,
+    footworkState: 'untracked',
     activeCueText: null,
     isRecording: false,
     wakeLockActive: false,
@@ -754,6 +758,7 @@ export function App({
           rightPunches: telemetry.rightPunches,
           totalPunches: telemetry.totalPunches,
           guardAlert: false,
+          footworkState: 'untracked',
           activeCueText: null,
           isRecording: false,
           wakeLockActive: false,
@@ -880,8 +885,8 @@ export function App({
       }
 
       if (frame) {
-        const frameCues = analyzer.processFrame(frame);
-        for (const c of frameCues) {
+        const frameResult = analyzer.analyzeFrame(frame);
+        for (const c of frameResult.cues) {
           candidateCues.push(c);
           if (c.category === 'guard') {
             guardAlertUntilMsRef.current = nowMs + 1000;
@@ -908,6 +913,7 @@ export function App({
       rightPunches: telemetry.rightPunches,
       totalPunches: telemetry.totalPunches,
       guardAlert: nowMs <= guardAlertUntilMsRef.current,
+      footworkState: analyzer.getFootworkState(),
       activeCueText: currentCueRef.current,
       isRecording: recorderRef.current.isRecording(),
       wakeLockActive: wakeLockRef.current?.isActive() ?? false,
@@ -959,6 +965,7 @@ export function App({
         rightPunches: 0,
         totalPunches: 0,
         guardAlert: false,
+        footworkState: 'untracked',
         activeCueText: null,
         isRecording: false,
         wakeLockActive: false,
@@ -1013,6 +1020,7 @@ export function App({
       rightPunches: 0,
       totalPunches: 0,
       guardAlert: false,
+      footworkState: 'untracked',
       activeCueText: null,
       isRecording: recorderRef.current.isRecording(),
       wakeLockActive: wakeLockRef.current?.isActive() ?? false,
@@ -1237,6 +1245,7 @@ export function App({
         rightPunches={hud.rightPunches}
         totalPunches={hud.totalPunches}
         guardAlert={hud.guardAlert}
+        footworkState={hud.footworkState}
         activeCueText={hud.activeCueText}
         isRecording={hud.isRecording}
         wakeLockActive={hud.wakeLockActive}

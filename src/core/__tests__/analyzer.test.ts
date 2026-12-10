@@ -502,7 +502,14 @@ describe('BoxingAnalyzer', () => {
       finishPacePpm: 0,
       postComboHeadMovementPercent: 0,
       keyMoments: [],
+      footworkRating: 'untracked',
+      footworkTrackedPercent: 0,
+      stanceBalancePercent: 100,
+      crossedFeetCount: 0,
+      flatFootedCount: 0,
+      detectedStance: 'unknown',
     });
+    expect(analyzer.getFootworkState()).toBe('untracked');
   });
 
   it('detects combinations (<=900ms), single-shot streaks, pause boundaries, and single_shots cue', () => {
@@ -820,5 +827,214 @@ describe('BoxingAnalyzer', () => {
 
     const pauseTelemetry = pauseAnalyzer.getTelemetry();
     expect(pauseTelemetry.postComboHeadMovementPercent).toBe(50);
+  });
+
+  it('skips footwork heuristics cleanly when ankles are cropped waist-up or low visibility (< 0.45)', () => {
+    const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+
+    // 1. Cropped waist-up (visibility = 0.25 < 0.45 on ankles) for 6 seconds -> zero footwork cues & untracked
+    for (let t = 0; t <= 6000; t += 200) {
+      const result = analyzer.analyzeFrame(
+        makeGuardFrame(t, {
+          [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.5, y: 0.92, z: 0, visibility: 0.25 },
+          [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.5, y: 0.92, z: 0, visibility: 0.25 },
+        }),
+      );
+      expect(result.footworkState).toBe('untracked');
+      expect(result.cues.some((c) => c.category === 'footwork')).toBe(false);
+    }
+
+    // 2. Fewer than 5 tracked frames (< 15% of total frames) still stays 'untracked'
+    for (let i = 1; i <= 3; i += 1) {
+      analyzer.analyzeFrame(
+        makeGuardFrame(6000 + i * 200, {
+          [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.61, y: 0.92, z: -0.08, visibility: 0.9 },
+          [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.39, y: 0.92, z: 0.08, visibility: 0.9 },
+        }),
+      );
+    }
+
+    const telemetry = analyzer.getTelemetry(6600);
+    expect(telemetry.footworkRating).toBe('untracked');
+    expect(telemetry.footworkTrackedPercent).toBeLessThan(15);
+    expect(telemetry.stanceBalancePercent).toBe(100);
+    expect(telemetry.crossedFeetCount).toBe(0);
+    expect(telemetry.flatFootedCount).toBe(0);
+    expect(telemetry.detectedStance).toBe('unknown');
+    expect(telemetry.keyMoments?.some((m) => m.type === 'footwork')).toBe(false);
+  });
+
+  it('detects narrow base and crossed feet (>= 400ms debounce, mirrored or normal), handles pause/gap resets, and tracks stanceBalancePercent', () => {
+    const makeFootFrame = (
+      ts: number,
+      leftX: number,
+      rightX: number,
+      mirrored = false,
+      bounceOffset = 0,
+    ): PoseFrame => {
+      const hipSign = mirrored ? -1 : 1;
+      return makeGuardFrame(ts, {
+        [POSE_LANDMARK.LEFT_SHOULDER]: { x: 0.5 + hipSign * 0.125, y: 0.4, z: 0, visibility: 1 },
+        [POSE_LANDMARK.RIGHT_SHOULDER]: { x: 0.5 - hipSign * 0.125, y: 0.4, z: 0, visibility: 1 },
+        [POSE_LANDMARK.LEFT_HIP]: { x: 0.5 + hipSign * 0.09, y: 0.68, z: 0, visibility: 1 },
+        [POSE_LANDMARK.RIGHT_HIP]: { x: 0.5 - hipSign * 0.09, y: 0.68, z: 0, visibility: 1 },
+        [POSE_LANDMARK.LEFT_KNEE]: { x: (0.5 + hipSign * 0.09 + leftX) / 2, y: 0.80, z: -0.04, visibility: 1 },
+        [POSE_LANDMARK.RIGHT_KNEE]: { x: (0.5 - hipSign * 0.09 + rightX) / 2, y: 0.80, z: 0.04, visibility: 1 },
+        [POSE_LANDMARK.LEFT_ANKLE]: { x: leftX, y: 0.94 + bounceOffset, z: -0.08, visibility: 1 },
+        [POSE_LANDMARK.RIGHT_ANKLE]: { x: rightX, y: 0.94 - bounceOffset, z: 0.08, visibility: 1 },
+      });
+    };
+
+    const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    // Solid wide base for 600ms (0, 200, 400, 600)
+    for (let t = 0; t <= 600; t += 200) {
+      const res = analyzer.analyzeFrame(makeFootFrame(t, 0.61, 0.39, false, (t % 400) * 0.0001));
+      expect(res.footworkState).toBe('balanced');
+      expect(res.cues.some((c) => c.issueKey === 'crossed_feet')).toBe(false);
+    }
+
+    // Brief 200ms narrow dip (< 400ms) -> must NOT count or cue
+    expect(
+      analyzer.analyzeFrame(makeFootFrame(800, 0.51, 0.49)).cues.some(
+        (c) => c.issueKey === 'crossed_feet',
+      ),
+    ).toBe(false);
+    expect(
+      analyzer.analyzeFrame(makeFootFrame(1000, 0.61, 0.39)).footworkState,
+    ).toBe('balanced');
+    expect(analyzer.getTelemetry(1000).crossedFeetCount).toBe(0);
+
+    // 250ms crossed feet before notifyPause() + 250ms after -> must NOT bridge across pause!
+    analyzer.analyzeFrame(makeFootFrame(1200, 0.45, 0.55));
+    analyzer.analyzeFrame(makeFootFrame(1450, 0.45, 0.55));
+    analyzer.notifyPause();
+    const afterPause = analyzer.analyzeFrame(makeFootFrame(10_000, 0.45, 0.55));
+    expect(afterPause.cues.some((c) => c.issueKey === 'crossed_feet')).toBe(false);
+    const afterPause2 = analyzer.analyzeFrame(makeFootFrame(10_250, 0.45, 0.55));
+    expect(afterPause2.cues.some((c) => c.issueKey === 'crossed_feet')).toBe(false);
+    analyzer.analyzeFrame(makeFootFrame(10_400, 0.61, 0.39));
+    expect(analyzer.getTelemetry().crossedFeetCount).toBe(0);
+
+    // Sustained crossover >= 400ms (left crosses past right: 0.43 vs 0.57)
+    analyzer.analyzeFrame(makeFootFrame(10_600, 0.43, 0.57));
+    analyzer.analyzeFrame(makeFootFrame(10_800, 0.43, 0.57));
+    const crossedRes = analyzer.analyzeFrame(makeFootFrame(11_050, 0.43, 0.57));
+    expect(crossedRes.footworkState).toBe('crossed');
+    expect(
+      crossedRes.cues.some(
+        (c) => c.category === 'footwork' && c.issueKey === 'crossed_feet',
+      ),
+    ).toBe(true);
+
+    // Recover wide base
+    const recoveredRes = analyzer.analyzeFrame(makeFootFrame(11_250, 0.61, 0.39));
+    expect(recoveredRes.footworkState).toBe('balanced');
+
+    // Mirrored camera orientation: hipSign = -1, normal has leftX < rightX, crossover has leftX > rightX!
+    const mirroredAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    mirroredAnalyzer.analyzeFrame(makeFootFrame(0, 0.39, 0.61, true));
+    mirroredAnalyzer.analyzeFrame(makeFootFrame(200, 0.39, 0.61, true));
+    expect(mirroredAnalyzer.analyzeFrame(makeFootFrame(400, 0.39, 0.61, true)).footworkState).toBe('balanced');
+    mirroredAnalyzer.analyzeFrame(makeFootFrame(600, 0.57, 0.43, true));
+    mirroredAnalyzer.analyzeFrame(makeFootFrame(800, 0.57, 0.43, true));
+    const mirrorCross = mirroredAnalyzer.analyzeFrame(makeFootFrame(1050, 0.57, 0.43, true));
+    expect(mirrorCross.footworkState).toBe('crossed');
+    expect(mirrorCross.cues.some((c) => c.issueKey === 'crossed_feet')).toBe(true);
+
+    const telemetry = analyzer.getTelemetry();
+    expect(telemetry.crossedFeetCount).toBe(1);
+    expect(telemetry.stanceBalancePercent).toBeGreaterThan(0);
+    expect(telemetry.stanceBalancePercent).toBeLessThan(100);
+    expect(telemetry.keyMoments?.some((m) => m.type === 'footwork')).toBe(true);
+  });
+
+  it('detects flat-footed inactivity after ~4.5s with cooldown gating, ignores shoulder rotation during punches, and rates scale-invariant mobility', () => {
+    // 1. Completely planted feet + punches (shoulder rotation) for 6s -> still flat-footed!
+    const flatAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    for (let t = 0; t <= 6000; t += 250) {
+      const punchPhase = t === 2000 || t === 3500;
+      const frame = makeGuardFrame(t, {
+        // Simulate shoulder rotation during punches while ankles remain stationary
+        [POSE_LANDMARK.LEFT_SHOULDER]: { x: punchPhase ? 0.60 : 0.625, y: 0.4, z: punchPhase ? -0.08 : 0, visibility: 1 },
+        [POSE_LANDMARK.RIGHT_SHOULDER]: { x: punchPhase ? 0.40 : 0.375, y: 0.4, z: punchPhase ? 0.08 : 0, visibility: 1 },
+        [POSE_LANDMARK.LEFT_ELBOW]: punchPhase ? { x: 0.78, y: 0.36, z: -0.08, visibility: 1 } : { x: 0.64, y: 0.51, z: -0.04, visibility: 1 },
+        [POSE_LANDMARK.LEFT_WRIST]: punchPhase ? { x: 0.94, y: 0.32, z: -0.15, visibility: 1 } : { x: 0.56, y: 0.32, z: -0.09, visibility: 1 },
+        [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.61, y: 0.94, z: -0.08, visibility: 1 },
+        [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.39, y: 0.94, z: 0.08, visibility: 1 },
+      });
+      const res = flatAnalyzer.analyzeFrame(frame);
+      if (t < 4500) {
+        expect(res.cues.some((c) => c.issueKey === 'flat_footed')).toBe(false);
+      }
+      if (t >= 4500) {
+        expect(res.footworkState).toBe('flat');
+        expect(res.cues.some((c) => c.issueKey === 'flat_footed')).toBe(true);
+      }
+    }
+    const flatTelemetry = flatAnalyzer.getTelemetry(6000);
+    // Debounced/cooldown-gated: counted once for the continuous flat stretch, not every frame
+    expect(flatTelemetry.flatFootedCount).toBe(1);
+    expect(flatTelemetry.footworkRating).toBe('flat');
+    expect(flatTelemetry.keyMoments?.some((m) => m.type === 'footwork')).toBe(true);
+
+    // 2. Scale-invariant active & sharp footwork across camera distances (scale=0.5 vs scale=2.0)
+    const sharpSmall = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    const sharpLarge = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    for (let i = 0; i <= 30; i += 1) {
+      const t = i * 200;
+      const step = Math.sin((t / 600) * Math.PI) * 0.045;
+      const bounce = Math.sin((t / 250) * Math.PI) * 0.015;
+      sharpSmall.analyzeFrame(
+        makeGuardFrame(
+          t,
+          {
+            [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.5 + (0.11 + step) * 0.5, y: 0.4 + (0.54 + bounce) * 0.5, z: -0.08 * 0.5, visibility: 1 },
+            [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.5 + (-0.11 + step) * 0.5, y: 0.4 + (0.54 - bounce) * 0.5, z: 0.08 * 0.5, visibility: 1 },
+          },
+          0.5,
+        ),
+      );
+      sharpLarge.analyzeFrame(
+        makeGuardFrame(
+          t,
+          {
+            [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.5 + (0.11 + step) * 2, y: 0.4 + (0.54 + bounce) * 2, z: -0.08 * 2, visibility: 1 },
+            [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.5 + (-0.11 + step) * 2, y: 0.4 + (0.54 - bounce) * 2, z: 0.08 * 2, visibility: 1 },
+          },
+          2,
+        ),
+      );
+    }
+
+    expect(sharpSmall.getTelemetry(6000).footworkRating).toBe('sharp');
+    expect(sharpLarge.getTelemetry(6000).footworkRating).toBe('sharp');
+    expect(sharpSmall.getTelemetry(6000).stanceBalancePercent).toBe(100);
+  });
+
+  it('infers orthodox, southpaw, switch, and unknown boxing stances from ankle z-stagger', () => {
+    const runStanceFrames = (
+      staggerFn: (idx: number) => { leftZ: number; rightZ: number },
+    ) => {
+      const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+      for (let i = 0; i < 12; i += 1) {
+        const { leftZ, rightZ } = staggerFn(i);
+        analyzer.analyzeFrame(
+          makeGuardFrame(i * 200, {
+            [POSE_LANDMARK.LEFT_ANKLE]: { x: 0.61, y: 0.94, z: leftZ, visibility: 1 },
+            [POSE_LANDMARK.RIGHT_ANKLE]: { x: 0.39, y: 0.94, z: rightZ, visibility: 1 },
+          }),
+        );
+      }
+      return analyzer.getTelemetry(2400).detectedStance;
+    };
+
+    expect(runStanceFrames(() => ({ leftZ: -0.09, rightZ: 0.08 }))).toBe('orthodox');
+    expect(runStanceFrames(() => ({ leftZ: 0.08, rightZ: -0.09 }))).toBe('southpaw');
+    expect(
+      runStanceFrames((i) =>
+        i < 6 ? { leftZ: -0.09, rightZ: 0.08 } : { leftZ: 0.08, rightZ: -0.09 },
+      ),
+    ).toBe('switch');
+    expect(runStanceFrames(() => ({ leftZ: 0, rightZ: 0 }))).toBe('unknown');
   });
 });

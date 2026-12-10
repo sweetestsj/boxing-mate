@@ -170,6 +170,10 @@ const PERSONA_TEMPLATES: Readonly<
     right_guard_drop: 'Right glove glued to the cheek—do not give away the hook!',
     guard_drop_punching:
       'Keep your free hand locked on your chin when you fire!',
+    crossed_feet:
+      'Do not cross your feet, champ! Keep that wide champion base!',
+    flat_footed:
+      'Bounce on the balls of your feet—stay light and explosive!',
     inactivity_lull: 'Too quiet! Touch them with the double jab and take over!',
     single_shots:
       'Stop throwing one at a time—let the 1-2-3 rip with swagger!',
@@ -186,6 +190,8 @@ const PERSONA_TEMPLATES: Readonly<
     right_guard_drop: 'Lock that right glove to your jaw—zero openings!',
     guard_drop_punching:
       'Anchor your opposite hand to your cheek every time you strike!',
+    crossed_feet: 'Keep your stance wide—never bring your ankles together!',
+    flat_footed: 'Light on your toes! Cut angles and keep your feet moving!',
     inactivity_lull: 'Break the pause—whip the jab twice and step in!',
     single_shots:
       'Singles are too easy to read—chain your cross and hook behind it!',
@@ -201,6 +207,10 @@ const PERSONA_TEMPLATES: Readonly<
     right_guard_drop: 'Right hand on the phone! Stop admire-watching!',
     guard_drop_punching:
       'Quit dropping your other hand when you punch—a hook will flatten you!',
+    crossed_feet:
+      'Watch your feet, kid! Step lead foot first—do not cross them!',
+    flat_footed:
+      'Quit standing in mud, kid! Stay up on your toes and bounce!',
     inactivity_lull: 'Quit waiting around—throw hands!',
     single_shots:
       'One punch at a time will not get it done, kid—put three together!',
@@ -216,6 +226,10 @@ const PERSONA_TEMPLATES: Readonly<
     right_guard_drop: 'Right hand dropped below chin line. Seal the right side.',
     guard_drop_punching:
       'Non-punching guard is dropping during extensions. Seal your opposite cheek.',
+    crossed_feet:
+      'Base narrowed. Widen to shoulder width and preserve your stance.',
+    flat_footed:
+      'Feet are planted. Re-engage ankle bounce and lateral pivots.',
     inactivity_lull: 'Output paused. Re-establish range with a probing jab.',
     single_shots:
       'Single-shot pattern detected. Link two to three punches per entry.',
@@ -231,6 +245,8 @@ const PERSONA_TEMPLATES: Readonly<
     right_guard_drop: 'Right hand HIGH! Stop dropping your guard!',
     guard_drop_punching:
       'Lock that idle hand to your jaw! Do not telegraph!',
+    crossed_feet: 'Do NOT cross your feet! Reset your base RIGHT NOW!',
+    flat_footed: 'Wake those feet up! Up on your toes—MOVE!',
     inactivity_lull: 'Why did you stop?! Double jab—MOVE!',
     single_shots: 'One punch is lazy! Throw three-punch bursts—GO!',
     static_head: 'Head off the line! You are a sitting target!',
@@ -244,6 +260,10 @@ const PERSONA_TEMPLATES: Readonly<
     right_guard_drop: 'Keep your right glove resting home on your jaw.',
     guard_drop_punching:
       'Stay balanced—keep your rear hand home while the lead flows.',
+    crossed_feet:
+      'Stay grounded—keep your stance wide and balanced as you glide.',
+    flat_footed:
+      'Float on the balls of your feet—let every step flow smoothly.',
     inactivity_lull: 'Find your rhythm again—flick a relaxed probe jab.',
     single_shots: 'Let the hands flow in twos and threes—stay loose.',
     static_head: 'Slip off center like water—do not stay where you threw.',
@@ -258,6 +278,9 @@ const PERSONA_TEMPLATES: Readonly<
     right_guard_drop: 'Right hand up! Keep your guard tight.',
     guard_drop_punching:
       'Keep your opposite hand up to protect your chin while punching.',
+    crossed_feet:
+      'Do not cross your feet—keep a shoulder-width boxing stance!',
+    flat_footed: 'Stay light on the balls of your feet and keep moving!',
     inactivity_lull: 'Keep working—snap your jab!',
     single_shots: 'Chain your punches—follow the jab with combinations!',
     static_head: 'Move your head off the center line!',

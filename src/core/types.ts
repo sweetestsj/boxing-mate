@@ -19,6 +19,14 @@ export const POSE_LANDMARK = Object.freeze({
   RIGHT_WRIST: 16,
   LEFT_HIP: 23,
   RIGHT_HIP: 24,
+  LEFT_KNEE: 25,
+  RIGHT_KNEE: 26,
+  LEFT_ANKLE: 27,
+  RIGHT_ANKLE: 28,
+  LEFT_HEEL: 29,
+  RIGHT_HEEL: 30,
+  LEFT_FOOT_INDEX: 31,
+  RIGHT_FOOT_INDEX: 32,
 } as const);
 
 export type PoseLandmarkIndex =
@@ -124,6 +132,7 @@ export const VOICE_BACKENDS: readonly VoiceBackend[] = Object.freeze([
 export type CueCategory =
   | 'pacing'
   | 'guard'
+  | 'footwork'
   | 'lull'
   | 'head_movement'
   | 'positive';
@@ -173,6 +182,18 @@ export interface GuardDropEvent {
 
 export type HeadMovementRating = 'low' | 'moderate' | 'high';
 
+export type FootworkRating = 'untracked' | 'flat' | 'active' | 'sharp';
+
+export type BoxingStance = 'orthodox' | 'southpaw' | 'switch' | 'unknown';
+
+export type FootworkLiveState = 'untracked' | 'balanced' | 'crossed' | 'flat';
+
+export interface AnalyzerFrameResult {
+  cues: CoachingCue[];
+  footworkState: FootworkLiveState;
+  detectedStance: BoxingStance;
+}
+
 export type DominantGuardDropSide = 'left' | 'right' | 'both' | 'none';
 
 export type RoundKeyMomentType =
@@ -180,7 +201,8 @@ export type RoundKeyMomentType =
   | 'lull'
   | 'guard_habit'
   | 'strong_finish'
-  | 'static_head';
+  | 'static_head'
+  | 'footwork';
 
 export interface RoundKeyMoment {
   timestampSec: number;
@@ -226,6 +248,12 @@ export interface RoundTelemetry {
   finishPacePpm?: number;
   postComboHeadMovementPercent?: number;
   keyMoments?: RoundKeyMoment[];
+  footworkRating?: FootworkRating;
+  footworkTrackedPercent?: number;
+  stanceBalancePercent?: number;
+  crossedFeetCount?: number;
+  flatFootedCount?: number;
+  detectedStance?: BoxingStance;
 }
 
 export interface RoundScorecard {
@@ -240,6 +268,9 @@ export interface RoundScorecard {
   guardDrops: number;
   lulls: number;
   headMovement: HeadMovementRating;
+  footworkRating: FootworkRating;
+  stanceBalancePercent: number;
+  detectedStance: BoxingStance;
   grade?: string;
 }
 

@@ -1,9 +1,11 @@
 import { sanitizeCustomVoiceEndpoint } from './settings.js';
 import {
   normalizeRoundDurationSeconds,
+  type BoxingStance,
   type CornermanSummary,
   type DominantGuardDropSide,
   type FetchLike,
+  type FootworkRating,
   type HeadMovementRating,
   type RoundKeyMoment,
   type RoundKeyMomentType,
@@ -22,6 +24,7 @@ const KEY_MOMENT_TYPES: ReadonlySet<RoundKeyMomentType> = new Set([
   'guard_habit',
   'strong_finish',
   'static_head',
+  'footwork',
 ]);
 
 interface NormalizedAnalytics {
@@ -55,6 +58,12 @@ interface NormalizedAnalytics {
   midPacePpm: number;
   finishPacePpm: number;
   postComboHeadMovementPercent: number;
+  footworkRating: FootworkRating;
+  footworkTrackedPercent: number;
+  stanceBalancePercent: number;
+  crossedFeetCount: number;
+  flatFootedCount: number;
+  detectedStance: BoxingStance;
   keyMoments: RoundKeyMoment[];
 }
 
@@ -314,6 +323,33 @@ function extractAnalytics(telemetry: RoundTelemetry): NormalizedAnalytics {
       ? round1(safePercent(telemetry.postComboHeadMovementPercent))
       : fallbackHeadPct;
 
+  const footworkRating: FootworkRating =
+    telemetry.footworkRating === 'flat' ||
+    telemetry.footworkRating === 'active' ||
+    telemetry.footworkRating === 'sharp' ||
+    telemetry.footworkRating === 'untracked'
+      ? telemetry.footworkRating
+      : 'untracked';
+  const footworkTrackedPercent =
+    telemetry.footworkTrackedPercent !== undefined
+      ? round1(safePercent(telemetry.footworkTrackedPercent, 0))
+      : footworkRating === 'untracked'
+        ? 0
+        : 100;
+  const stanceBalancePercent =
+    telemetry.stanceBalancePercent !== undefined
+      ? round1(safePercent(telemetry.stanceBalancePercent, 100))
+      : 100;
+  const crossedFeetCount = safeNonNegativeInt(telemetry.crossedFeetCount);
+  const flatFootedCount = safeNonNegativeInt(telemetry.flatFootedCount);
+  const detectedStance: BoxingStance =
+    telemetry.detectedStance === 'orthodox' ||
+    telemetry.detectedStance === 'southpaw' ||
+    telemetry.detectedStance === 'switch' ||
+    telemetry.detectedStance === 'unknown'
+      ? telemetry.detectedStance
+      : 'unknown';
+
   return {
     roundDurationSeconds: normalizeRoundDurationSeconds(
       telemetry.roundDurationSeconds,
@@ -348,6 +384,12 @@ function extractAnalytics(telemetry: RoundTelemetry): NormalizedAnalytics {
     midPacePpm,
     finishPacePpm,
     postComboHeadMovementPercent,
+    footworkRating,
+    footworkTrackedPercent,
+    stanceBalancePercent,
+    crossedFeetCount,
+    flatFootedCount,
+    detectedStance,
     keyMoments: sanitizeKeyMoments(telemetry.keyMoments),
   };
 }
@@ -393,6 +435,17 @@ function computeGrade(a: NormalizedAnalytics): string {
     score -= 4;
   }
 
+  if (a.footworkRating !== 'untracked') {
+    if (a.footworkRating === 'sharp' && a.stanceBalancePercent >= 90) {
+      score += 4;
+    } else if (a.footworkRating === 'flat') {
+      score -= 4;
+    }
+    if (a.crossedFeetCount >= 3 || a.stanceBalancePercent < 75) {
+      score -= 4;
+    }
+  }
+
   if (a.paceDrop >= 30) {
     score -= 8;
   }
@@ -422,6 +475,9 @@ function buildScorecard(
     guardDrops: a.guardDrops,
     lulls: a.lulls,
     headMovement: a.headMovementRating,
+    footworkRating: a.footworkRating,
+    stanceBalancePercent: a.stanceBalancePercent,
+    detectedStance: a.detectedStance,
     grade: computeGrade(a),
   };
 }
@@ -508,6 +564,26 @@ function buildStrengths(a: NormalizedAnalytics): string[] {
   }
 
   if (
+    a.footworkRating !== 'untracked' &&
+    (a.footworkRating === 'sharp' ||
+      (a.footworkRating === 'active' &&
+        a.stanceBalancePercent >= 90 &&
+        a.crossedFeetCount === 0))
+  ) {
+    const stancePrefix =
+      a.detectedStance !== 'unknown' ? `${a.detectedStance} ` : '';
+    if (a.crossedFeetCount === 0) {
+      strengths.push(
+        `${a.footworkRating === 'sharp' ? 'Sharp' : 'Active'} ${stancePrefix}footwork holding ${Math.round(a.stanceBalancePercent)}% stance balance with zero foot-crossing.`,
+      );
+    } else {
+      strengths.push(
+        `Sharp ${stancePrefix}footwork and ring mobility holding ${Math.round(a.stanceBalancePercent)}% stance balance.`,
+      );
+    }
+  }
+
+  if (
     a.totalPunches >= 6 &&
     a.finishPacePpm >= a.openingPacePpm * 1.15 &&
     a.finishPacePpm >= 20
@@ -590,6 +666,18 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
     }
   }
 
+  if (a.footworkRating !== 'untracked') {
+    if (a.crossedFeetCount > 0 || a.stanceBalancePercent < 85) {
+      focuses.push(
+        `You crossed or narrowed your base ${pluralize(Math.max(1, a.crossedFeetCount), 'time')} (${Math.round(a.stanceBalancePercent)}% stance balance)—step lead foot first, never bring your ankles together.`,
+      );
+    } else if (a.footworkRating === 'flat' || a.flatFootedCount > 0) {
+      focuses.push(
+        `Your feet got flat-footed${a.flatFootedCount > 0 ? ` (${pluralize(a.flatFootedCount, 'stretch')})` : ''}—stay on the balls of your feet and pivot off your lead foot after combos.`,
+      );
+    }
+  }
+
   if (
     a.openingPacePpm > 0 &&
     a.midPacePpm > 0 &&
@@ -653,6 +741,9 @@ function buildHeadline(a: NormalizedAnalytics, grade: string): string {
   if (a.lateRoundGuardDrops >= 2) {
     return `Late-Round Guard Fade (${grade}) — ${pluralizePunches(a.totalPunches)}`;
   }
+  if (a.footworkRating !== 'untracked' && a.crossedFeetCount >= 2) {
+    return `Footwork Base Drift (${grade}) — ${Math.round(a.stanceBalancePercent)}% Balance`;
+  }
   if (a.hasComboData && a.comboCount >= 4 && a.longestCombo >= 3) {
     return `${a.longestCombo}-Punch Flurries (${grade}) — ${pluralizePunches(a.totalPunches)} at ${Math.round(a.ppm)} PPM`;
   }
@@ -712,15 +803,30 @@ function buildSpokenScript(
     guardClause = `Guard stayed locked at ${guardPct} percent.`;
   }
 
+  const stanceWord =
+    a.detectedStance !== 'unknown' ? `${a.detectedStance} ` : '';
+  const hasFootworkCrossIssue =
+    a.footworkRating !== 'untracked' &&
+    (a.crossedFeetCount > 0 || a.stanceBalancePercent < 85);
+  const hasFootworkFlatIssue =
+    a.footworkRating !== 'untracked' &&
+    (a.footworkRating === 'flat' || a.flatFootedCount > 0);
+
   let secondClause: string;
   if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
     secondClause = 'Your head froze on the center line after punching.';
+  } else if (hasFootworkCrossIssue) {
+    secondClause = `You crossed your feet ${pluralize(Math.max(1, a.crossedFeetCount), 'time')} at ${Math.round(a.stanceBalancePercent)} percent balance.`;
   } else if (paceDrop >= 25) {
     secondClause = `Pace fell ${paceDrop} percent from ${Math.round(a.earlyHalfPpm)} to ${Math.round(a.lateHalfPpm)} a minute.`;
+  } else if (hasFootworkFlatIssue) {
+    secondClause = 'Your feet stayed flat instead of cutting angles.';
   } else if (a.totalPunches >= 6 && a.finishPacePpm > a.openingPacePpm * 1.15) {
     secondClause = `Strong ${Math.round(a.finishPacePpm)} PPM finish after a ${Math.round(a.openingPacePpm)} opening.`;
   } else if (a.lulls > 0) {
     secondClause = `You stalled into a ${Math.round(a.longestLull)}-second lull.`;
+  } else if (a.footworkRating === 'sharp' && a.stanceBalancePercent >= 90) {
+    secondClause = `Sharp ${stanceWord}footwork held ${Math.round(a.stanceBalancePercent)} percent balance.`;
   } else if (a.totalPunches === 0) {
     secondClause = `Head movement stayed ${a.headMovementRating} on the center line.`;
   } else {
@@ -738,8 +844,12 @@ function buildSpokenScript(
     drillClause = `glue your ${hand} glove to your cheekbone on every punch`;
   } else if (a.guardDrops > 0 || guardPct < 85) {
     drillClause = 'snap every punch straight back to chin height';
+  } else if (hasFootworkCrossIssue) {
+    drillClause = 'step lead foot first, never bring your ankles together';
   } else if (a.hasComboData && a.totalPunches >= 5 && a.singleShotRatio >= 0.65) {
     drillClause = 'chain your jab into a 1-2-3 instead of resetting';
+  } else if (hasFootworkFlatIssue) {
+    drillClause = 'stay on the balls of your feet and pivot off your lead foot after combos';
   } else if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
     drillClause = 'exit every combo with a sharp slip or roll';
   } else if (paceDrop >= 25) {

@@ -17,6 +17,10 @@ function formatClockDuration(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+function formatTitleCase(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
 export function SummaryModal({
   summary,
   isSpeaking,
@@ -27,9 +31,10 @@ export function SummaryModal({
   onDone,
 }: SummaryModalProps) {
   const { scorecard, headline, spokenText, strengths, improvements } = summary;
-  const headMovementLabel =
-    scorecard.headMovement.charAt(0).toUpperCase() +
-    scorecard.headMovement.slice(1);
+  const headMovementLabel = formatTitleCase(scorecard.headMovement);
+  const footworkRating = scorecard.footworkRating ?? 'untracked';
+  const stanceBalancePercent = scorecard.stanceBalancePercent ?? 100;
+  const detectedStance = scorecard.detectedStance ?? 'unknown';
 
   return (
     <div
@@ -108,6 +113,25 @@ export function SummaryModal({
           <div className="scorecard-cell">
             <dt className="scorecard-label">Guard Drops</dt>
             <dd className="scorecard-value tabular">{scorecard.guardDrops}</dd>
+          </div>
+          <div className="scorecard-cell scorecard-cell-wide">
+            <dt className="scorecard-label">Footwork</dt>
+            <dd className="scorecard-value tabular">
+              {footworkRating === 'untracked' ? (
+                'Feet out of frame'
+              ) : (
+                <>
+                  {formatTitleCase(footworkRating)}{' '}
+                  <span className="scorecard-sub">
+                    ({Math.round(stanceBalancePercent)}% balance
+                    {detectedStance !== 'unknown'
+                      ? ` · ${formatTitleCase(detectedStance)}`
+                      : ''}
+                    )
+                  </span>
+                </>
+              )}
+            </dd>
           </div>
         </dl>
 
