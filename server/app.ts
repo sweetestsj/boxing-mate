@@ -3,18 +3,22 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import {
-  ROUND_DURATIONS_SECONDS,
+  MAX_ROUND_DURATION_SECONDS,
+  MIN_ROUND_DURATION_SECONDS,
   VOICE_PERSONA_IDS,
   type CoachingCue,
   type CornermanSummary,
   type CueCategory,
   type CuePriority,
+  type DominantGuardDropSide,
   type FetchLike,
   type GuardDropEvent,
   type HeadMovementRating,
   type PunchEvent,
   type PunchSide,
   type RoundDurationSeconds,
+  type RoundKeyMoment,
+  type RoundKeyMomentType,
   type RoundTelemetry,
   type SummaryRequest,
   type VoicePersonaId,
@@ -83,6 +87,19 @@ const HEAD_MOVEMENT_RATINGS: ReadonlySet<HeadMovementRating> = new Set([
 
 const PUNCH_SIDES: ReadonlySet<PunchSide> = new Set(['left', 'right']);
 const GUARD_DROP_SIDES: ReadonlySet<string> = new Set(['left', 'right', 'both']);
+const DOMINANT_GUARD_DROP_SIDES: ReadonlySet<DominantGuardDropSide> = new Set([
+  'left',
+  'right',
+  'both',
+  'none',
+]);
+const KEY_MOMENT_TYPES: ReadonlySet<RoundKeyMomentType> = new Set([
+  'flurry',
+  'lull',
+  'guard_habit',
+  'strong_finish',
+  'static_head',
+]);
 const CUE_CATEGORIES: ReadonlySet<CueCategory> = new Set([
   'pacing',
   'guard',
@@ -98,6 +115,8 @@ const CUE_PRIORITIES: ReadonlySet<CuePriority> = new Set([
 ]);
 
 const MAX_EVENT_ITEMS = 5000;
+const MAX_KEY_MOMENTS = 20;
+const MAX_KEY_MOMENT_DETAIL_LENGTH = 300;
 const MAX_TIMESTAMP_MS = 1e15;
 const MAX_ELAPSED_SECONDS = 86_400;
 const MAX_COUNT = 100_000;
@@ -155,16 +174,33 @@ function readOptionalNumberInRange(
   return { ok: true, value: raw };
 }
 
+function readTrulyOptionalNumberInRange(
+  record: Record<string, unknown>,
+  key: string,
+  minValue: number,
+  maxValue: number,
+): { ok: true; value?: number } | { ok: false } {
+  const raw = getOwn(record, key);
+  if (raw === undefined) {
+    return { ok: true, value: undefined };
+  }
+  if (!isFiniteInRange(raw, minValue, maxValue)) {
+    return { ok: false };
+  }
+  return { ok: true, value: raw };
+}
+
 function readOptionalValidatedArray<T>(
   record: Record<string, unknown>,
   key: string,
   validateItem: (item: unknown) => T | null,
+  maxItems: number = MAX_EVENT_ITEMS,
 ): { ok: true; value: T[] } | { ok: false } {
   const raw = getOwn(record, key);
   if (raw === undefined) {
     return { ok: true, value: [] };
   }
-  if (!Array.isArray(raw) || raw.length > MAX_EVENT_ITEMS) {
+  if (!Array.isArray(raw) || raw.length > maxItems) {
     return { ok: false };
   }
   const validated: T[] = [];
@@ -300,6 +336,33 @@ function validateCoachingCue(item: unknown): CoachingCue | null {
   return cue;
 }
 
+function validateRoundKeyMoment(item: unknown): RoundKeyMoment | null {
+  if (!isPlainRecord(item)) {
+    return null;
+  }
+  const timestampSec = getOwn(item, 'timestampSec');
+  const type = getOwn(item, 'type');
+  const detail = getOwn(item, 'detail');
+
+  if (
+    !isFiniteInRange(timestampSec, 0, MAX_ELAPSED_SECONDS) ||
+    typeof type !== 'string' ||
+    !KEY_MOMENT_TYPES.has(type as RoundKeyMomentType) ||
+    typeof detail !== 'string' ||
+    detail.trim() === '' ||
+    detail.length > MAX_KEY_MOMENT_DETAIL_LENGTH ||
+    CONTROL_CHAR_RE.test(detail)
+  ) {
+    return null;
+  }
+
+  return {
+    timestampSec,
+    type: type as RoundKeyMomentType,
+    detail: detail.trim(),
+  };
+}
+
 function validateSummaryRequest(
   payload: unknown,
 ): { ok: true; value: SummaryRequest } | { ok: false; error: string } {
@@ -323,14 +386,13 @@ function validateSummaryRequest(
   const roundDurationSeconds = getOwn(rawTelemetry, 'roundDurationSeconds');
   if (
     typeof roundDurationSeconds !== 'number' ||
-    !Number.isFinite(roundDurationSeconds) ||
-    !(ROUND_DURATIONS_SECONDS as readonly number[]).includes(
-      roundDurationSeconds,
-    )
+    !Number.isInteger(roundDurationSeconds) ||
+    roundDurationSeconds < MIN_ROUND_DURATION_SECONDS ||
+    roundDurationSeconds > MAX_ROUND_DURATION_SECONDS
   ) {
     return {
       ok: false,
-      error: 'telemetry.roundDurationSeconds must be 60, 120, or 180.',
+      error: `telemetry.roundDurationSeconds must be an integer between ${MIN_ROUND_DURATION_SECONDS} and ${MAX_ROUND_DURATION_SECONDS}.`,
     };
   }
 
@@ -440,6 +502,73 @@ function validateSummaryRequest(
     MAX_VARIANCE,
   );
 
+  const comboCount = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'comboCount',
+    0,
+    MAX_COUNT,
+  );
+  const longestCombo = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'longestCombo',
+    0,
+    MAX_COUNT,
+  );
+  const singleShotRatio = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'singleShotRatio',
+    0,
+    1,
+  );
+  const avgComboLength = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'avgComboLength',
+    0,
+    MAX_COUNT,
+  );
+  const guardDropsWhilePunching = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'guardDropsWhilePunching',
+    0,
+    MAX_COUNT,
+  );
+  const guardDropsIdle = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'guardDropsIdle',
+    0,
+    MAX_COUNT,
+  );
+  const lateRoundGuardDrops = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'lateRoundGuardDrops',
+    0,
+    MAX_COUNT,
+  );
+  const openingPacePpm = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'openingPacePpm',
+    0,
+    MAX_PPM,
+  );
+  const midPacePpm = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'midPacePpm',
+    0,
+    MAX_PPM,
+  );
+  const finishPacePpm = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'finishPacePpm',
+    0,
+    MAX_PPM,
+  );
+  const postComboHeadMovementPercent = readTrulyOptionalNumberInRange(
+    rawTelemetry,
+    'postComboHeadMovementPercent',
+    0,
+    100,
+  );
+
   if (
     !elapsedSeconds.ok ||
     !totalPunches.ok ||
@@ -455,7 +584,18 @@ function validateSummaryRequest(
     !rightGuardDropCount.ok ||
     !lullCount.ok ||
     !longestLullSeconds.ok ||
-    !headMovementVariance.ok
+    !headMovementVariance.ok ||
+    !comboCount.ok ||
+    !longestCombo.ok ||
+    !singleShotRatio.ok ||
+    !avgComboLength.ok ||
+    !guardDropsWhilePunching.ok ||
+    !guardDropsIdle.ok ||
+    !lateRoundGuardDrops.ok ||
+    !openingPacePpm.ok ||
+    !midPacePpm.ok ||
+    !finishPacePpm.ok ||
+    !postComboHeadMovementPercent.ok
   ) {
     return { ok: false, error: 'Invalid or out-of-range numeric field in telemetry.' };
   }
@@ -470,6 +610,23 @@ function validateSummaryRequest(
       return { ok: false, error: 'Invalid telemetry.headMovementRating.' };
     }
     headMovementRating = rawHeadMovement as HeadMovementRating;
+  }
+
+  const rawDominantGuardDropSide = getOwn(
+    rawTelemetry,
+    'dominantGuardDropSide',
+  );
+  let dominantGuardDropSide: DominantGuardDropSide | undefined;
+  if (rawDominantGuardDropSide !== undefined) {
+    if (
+      typeof rawDominantGuardDropSide !== 'string' ||
+      !DOMINANT_GUARD_DROP_SIDES.has(
+        rawDominantGuardDropSide as DominantGuardDropSide,
+      )
+    ) {
+      return { ok: false, error: 'Invalid telemetry.dominantGuardDropSide.' };
+    }
+    dominantGuardDropSide = rawDominantGuardDropSide as DominantGuardDropSide;
   }
 
   const punchEvents = readOptionalValidatedArray(
@@ -488,8 +645,19 @@ function validateSummaryRequest(
     validateCoachingCue,
   );
 
+  const hasKeyMoments = getOwn(rawTelemetry, 'keyMoments') !== undefined;
+  const keyMoments = readOptionalValidatedArray(
+    rawTelemetry,
+    'keyMoments',
+    validateRoundKeyMoment,
+    MAX_KEY_MOMENTS,
+  );
+
   if (!punchEvents.ok || !guardDropEvents.ok || !cuesDelivered.ok) {
     return { ok: false, error: 'Invalid event array in telemetry.' };
+  }
+  if (!keyMoments.ok) {
+    return { ok: false, error: 'Invalid telemetry.keyMoments array.' };
   }
 
   const telemetry: RoundTelemetry = {
@@ -514,6 +682,38 @@ function validateSummaryRequest(
     headMovementRating,
     cuesDelivered: cuesDelivered.value,
   };
+
+  if (comboCount.value !== undefined) telemetry.comboCount = comboCount.value;
+  if (longestCombo.value !== undefined) telemetry.longestCombo = longestCombo.value;
+  if (singleShotRatio.value !== undefined) {
+    telemetry.singleShotRatio = singleShotRatio.value;
+  }
+  if (avgComboLength.value !== undefined) {
+    telemetry.avgComboLength = avgComboLength.value;
+  }
+  if (guardDropsWhilePunching.value !== undefined) {
+    telemetry.guardDropsWhilePunching = guardDropsWhilePunching.value;
+  }
+  if (guardDropsIdle.value !== undefined) {
+    telemetry.guardDropsIdle = guardDropsIdle.value;
+  }
+  if (dominantGuardDropSide !== undefined) {
+    telemetry.dominantGuardDropSide = dominantGuardDropSide;
+  }
+  if (lateRoundGuardDrops.value !== undefined) {
+    telemetry.lateRoundGuardDrops = lateRoundGuardDrops.value;
+  }
+  if (openingPacePpm.value !== undefined) {
+    telemetry.openingPacePpm = openingPacePpm.value;
+  }
+  if (midPacePpm.value !== undefined) telemetry.midPacePpm = midPacePpm.value;
+  if (finishPacePpm.value !== undefined) {
+    telemetry.finishPacePpm = finishPacePpm.value;
+  }
+  if (postComboHeadMovementPercent.value !== undefined) {
+    telemetry.postComboHeadMovementPercent = postComboHeadMovementPercent.value;
+  }
+  if (hasKeyMoments) telemetry.keyMoments = keyMoments.value;
 
   return {
     ok: true,

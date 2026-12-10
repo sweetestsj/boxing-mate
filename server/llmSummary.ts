@@ -153,15 +153,19 @@ function buildPrompts(
     : VOICE_PERSONAS.default_male;
 
   const systemPrompt = [
-    'You are an experienced boxing cornerman delivering a concise between-round breakdown.',
+    'You are an experienced boxing cornerman delivering a sharp, fight-specific between-round breakdown.',
     `Adopt the "${personaDef.name}" coaching voice (${personaDef.description}).`,
     'Respond ONLY with a valid single-line JSON object matching this exact schema:',
     '{"headline": string, "spokenText": string, "strengths": string[], "improvements": string[]}',
     'Rules:',
-    '- spokenText must be 40-65 words (15-25 seconds spoken), one crisp paragraph with zero newlines or control characters.',
-    '- Reference the exact round numbers provided without inventing unrecorded punches or stats.',
-    '- strengths: 1 to 3 concise bullets.',
-    '- improvements: 1 to 2 actionable next-round focuses.',
+    '- NEVER use generic filler or clichés such as "good job overall", "keep working hard", "nice effort", or "great round".',
+    '- ALWAYS cite 2-3 concrete numbers, timestamps from keyMoments, or specific habits from the round (combo counts/lengths, single-shot ratio, which hand dropped while punching, late-round fatigue drops, 3-phase opening/mid/finish PPM, post-combo head exit %).',
+    '- Name the exact boxing counter risk when diagnosing a defensive flaw (for example, dropping the right hand on the jab exposes the chin to a counter left hook).',
+    '- Prescribe 1 crisp, drillable next-round adjustment in the persona authentic voice.',
+    '- Reference ONLY exact numbers provided without inventing unrecorded punches or stats.',
+    '- spokenText must be 45-70 words (15-25 seconds spoken), one crisp paragraph with zero newlines or control characters.',
+    '- strengths: 1 to 3 concise, data-backed bullets.',
+    '- improvements: 1 to 2 actionable, drillable next-round focuses.',
     '- Do not include markdown, emojis, or control characters.',
   ].join('\n');
 
@@ -169,14 +173,31 @@ function buildPrompts(
   const userPayload = {
     persona: request.persona,
     scorecard: baseline.scorecard,
-    details: {
+    rhythmAndCombos: {
+      comboCount: telemetry.comboCount ?? 0,
+      longestCombo: telemetry.longestCombo ?? 0,
+      avgComboLength: telemetry.avgComboLength ?? 0,
+      singleShotRatio: telemetry.singleShotRatio ?? 0,
+    },
+    paceCurve: {
       earlyHalfPpm: telemetry.earlyHalfPpm,
       lateHalfPpm: telemetry.lateHalfPpm,
+      openingPacePpm: telemetry.openingPacePpm ?? 0,
+      midPacePpm: telemetry.midPacePpm ?? 0,
+      finishPacePpm: telemetry.finishPacePpm ?? 0,
+      longestLullSeconds: telemetry.longestLullSeconds,
+    },
+    defenseAndHeadMovement: {
       leftGuardDropCount: telemetry.leftGuardDropCount,
       rightGuardDropCount: telemetry.rightGuardDropCount,
-      longestLullSeconds: telemetry.longestLullSeconds,
+      guardDropsWhilePunching: telemetry.guardDropsWhilePunching ?? 0,
+      guardDropsIdle: telemetry.guardDropsIdle ?? 0,
+      dominantGuardDropSide: telemetry.dominantGuardDropSide ?? 'none',
+      lateRoundGuardDrops: telemetry.lateRoundGuardDrops ?? 0,
       headMovementVariance: telemetry.headMovementVariance,
+      postComboHeadMovementPercent: telemetry.postComboHeadMovementPercent ?? 0,
     },
+    keyMoments: telemetry.keyMoments ?? [],
   };
 
   return {

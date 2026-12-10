@@ -58,6 +58,28 @@ describe('VOICE_PERSONAS & formatCueForPersona', () => {
     expect(formatCueForPersona(unmappedCue, 'old_school_cornerman')).toBe(
       'Custom ring message',
     );
+
+    for (const issueKey of [
+      'single_shots',
+      'guard_drop_punching',
+      'post_combo_head',
+    ]) {
+      const cue: CoachingCue = {
+        id: `k-${issueKey}`,
+        category: 'guard',
+        priority: 'high',
+        text: 'Fallback text',
+        timestampMs: 3000,
+        issueKey,
+      };
+      const oldSchoolText = formatCueForPersona(cue, 'old_school_cornerman');
+      const techText = formatCueForPersona(cue, 'calm_technician');
+      const femaleText = formatCueForPersona(cue, 'default_female');
+      expect(oldSchoolText).not.toBe('Fallback text');
+      expect(techText).not.toBe('Fallback text');
+      expect(oldSchoolText).not.toBe(techText);
+      expect(femaleText).not.toBe(oldSchoolText);
+    }
   });
 });
 

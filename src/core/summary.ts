@@ -1,7 +1,11 @@
 import { sanitizeCustomVoiceEndpoint } from './settings.js';
 import type {
   CornermanSummary,
+  DominantGuardDropSide,
   FetchLike,
+  HeadMovementRating,
+  RoundKeyMoment,
+  RoundKeyMomentType,
   RoundScorecard,
   RoundTelemetry,
   SummaryAdapter,
@@ -11,25 +15,76 @@ import type {
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const MAX_SAFE_TELEMETRY_NUMBER = 1_000_000;
+const KEY_MOMENT_TYPES: ReadonlySet<RoundKeyMomentType> = new Set([
+  'flurry',
+  'lull',
+  'guard_habit',
+  'strong_finish',
+  'static_head',
+]);
 
-function safeNonNegative(value: number, fallback = 0): number {
+interface NormalizedAnalytics {
+  roundDurationSeconds: number;
+  elapsedSeconds: number;
+  worked: string;
+  totalPunches: number;
+  leftPunches: number;
+  rightPunches: number;
+  ppm: number;
+  earlyHalfPpm: number;
+  lateHalfPpm: number;
+  paceDrop: number;
+  guardDiscipline: number;
+  guardDrops: number;
+  leftGuardDrops: number;
+  rightGuardDrops: number;
+  lulls: number;
+  longestLull: number;
+  headMovementRating: HeadMovementRating;
+  comboCount: number;
+  longestCombo: number;
+  singleShotRatio: number;
+  avgComboLength: number;
+  guardDropsWhilePunching: number;
+  guardDropsIdle: number;
+  dominantGuardDropSide: DominantGuardDropSide;
+  lateRoundGuardDrops: number;
+  openingPacePpm: number;
+  midPacePpm: number;
+  finishPacePpm: number;
+  postComboHeadMovementPercent: number;
+  keyMoments: RoundKeyMoment[];
+}
+
+function safeNonNegative(value: unknown, fallback = 0): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     return fallback;
   }
   return Math.min(value, MAX_SAFE_TELEMETRY_NUMBER);
 }
 
-function round1(value: number, fallback = 0): number {
+function safeNonNegativeInt(value: unknown, fallback = 0): number {
+  return Math.round(safeNonNegative(value, fallback));
+}
+
+function round1(value: unknown, fallback = 0): number {
   const safe = safeNonNegative(value, fallback);
   const scaled = safe * 10;
   return Number.isFinite(scaled) ? Math.round(scaled) / 10 : safe;
 }
 
-function safePercent(value: number, fallback = 0): number {
+function safePercent(value: unknown, fallback = 0): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return fallback;
   }
   return Math.max(0, Math.min(100, value));
+}
+
+function safeUnitRatio(value: unknown, fallback = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.max(0, Math.min(1, value));
 }
 
 function pluralizePunches(count: number): string {
@@ -49,44 +104,279 @@ function formatWorkedTime(elapsedSeconds: number): string {
   return `${mins}m ${secs}s`;
 }
 
-function computeGrade(telemetry: RoundTelemetry): string {
-  let score = 70;
-  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
-  const ppm = safeNonNegative(telemetry.punchesPerMinute);
-  const guardDiscipline = safePercent(telemetry.guardDisciplinePercent, 100);
-  const paceDrop = safeNonNegative(telemetry.paceDropOffPercent);
-  const lulls = Math.round(safeNonNegative(telemetry.lullCount));
+function deriveCombosFromEvents(telemetry: RoundTelemetry): {
+  comboCount: number;
+  longestCombo: number;
+  singleShotRatio: number;
+  avgComboLength: number;
+} {
+  const events = Array.isArray(telemetry.punchEvents) ? telemetry.punchEvents : [];
+  if (events.length === 0) {
+    return {
+      comboCount: 0,
+      longestCombo: 0,
+      singleShotRatio: 0,
+      avgComboLength: 0,
+    };
+  }
+  const sorted = events
+    .filter(
+      (e) =>
+        e &&
+        typeof e.timestampMs === 'number' &&
+        Number.isFinite(e.timestampMs) &&
+        e.timestampMs >= 0,
+    )
+    .map((e) => e.timestampMs)
+    .sort((a, b) => a - b);
 
-  if (ppm >= 55) {
+  if (sorted.length === 0) {
+    return {
+      comboCount: 0,
+      longestCombo: 0,
+      singleShotRatio: 0,
+      avgComboLength: 0,
+    };
+  }
+
+  let comboCount = 0;
+  let longestCombo = 1;
+  let singleShotCount = 0;
+  let comboPunches = 0;
+  let run = 1;
+
+  for (let i = 1; i < sorted.length; i += 1) {
+    if (sorted[i] - sorted[i - 1] <= 900) {
+      run += 1;
+    } else {
+      if (run >= 2) {
+        comboCount += 1;
+        comboPunches += run;
+      } else {
+        singleShotCount += 1;
+      }
+      longestCombo = Math.max(longestCombo, run);
+      run = 1;
+    }
+  }
+  if (run >= 2) {
+    comboCount += 1;
+    comboPunches += run;
+  } else {
+    singleShotCount += 1;
+  }
+  longestCombo = Math.max(longestCombo, run);
+
+  return {
+    comboCount,
+    longestCombo,
+    singleShotRatio: Math.round((singleShotCount / sorted.length) * 1000) / 1000,
+    avgComboLength:
+      comboCount > 0 ? Math.round((comboPunches / comboCount) * 10) / 10 : 0,
+  };
+}
+
+function sanitizeKeyMoments(raw: unknown): RoundKeyMoment[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const valid: RoundKeyMoment[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Partial<RoundKeyMoment>;
+    if (
+      typeof rec.timestampSec !== 'number' ||
+      !Number.isFinite(rec.timestampSec) ||
+      rec.timestampSec < 0 ||
+      typeof rec.type !== 'string' ||
+      !KEY_MOMENT_TYPES.has(rec.type as RoundKeyMomentType) ||
+      typeof rec.detail !== 'string' ||
+      rec.detail.trim() === '' ||
+      CONTROL_CHAR_RE.test(rec.detail)
+    ) {
+      continue;
+    }
+    valid.push({
+      timestampSec: round1(rec.timestampSec),
+      type: rec.type as RoundKeyMomentType,
+      detail: rec.detail.trim().slice(0, 240),
+    });
+    if (valid.length >= 6) {
+      break;
+    }
+  }
+  return valid;
+}
+
+function extractAnalytics(telemetry: RoundTelemetry): NormalizedAnalytics {
+  const totalPunches = safeNonNegativeInt(telemetry.totalPunches);
+  const leftPunches = safeNonNegativeInt(telemetry.leftPunches);
+  const rightPunches = safeNonNegativeInt(telemetry.rightPunches);
+  const elapsedSeconds = round1(telemetry.elapsedSeconds);
+  const earlyHalfPpm = round1(telemetry.earlyHalfPpm);
+  const lateHalfPpm = round1(telemetry.lateHalfPpm);
+  const guardDiscipline =
+    Math.round(safePercent(telemetry.guardDisciplinePercent, 100) * 10) / 10;
+  const guardDrops = safeNonNegativeInt(telemetry.guardDropCount);
+  const leftGuardDrops = safeNonNegativeInt(telemetry.leftGuardDropCount);
+  const rightGuardDrops = safeNonNegativeInt(telemetry.rightGuardDropCount);
+  const headMovementRating: HeadMovementRating =
+    telemetry.headMovementRating === 'high' ||
+    telemetry.headMovementRating === 'moderate' ||
+    telemetry.headMovementRating === 'low'
+      ? telemetry.headMovementRating
+      : 'low';
+
+  const derivedCombos =
+    telemetry.comboCount === undefined
+      ? deriveCombosFromEvents(telemetry)
+      : null;
+
+  const comboCount =
+    telemetry.comboCount !== undefined
+      ? safeNonNegativeInt(telemetry.comboCount)
+      : (derivedCombos?.comboCount ?? 0);
+  const longestCombo =
+    telemetry.longestCombo !== undefined
+      ? safeNonNegativeInt(telemetry.longestCombo)
+      : (derivedCombos?.longestCombo ?? (totalPunches > 0 && comboCount === 0 ? 1 : 0));
+  const singleShotRatio =
+    telemetry.singleShotRatio !== undefined
+      ? safeUnitRatio(telemetry.singleShotRatio)
+      : (derivedCombos?.singleShotRatio ?? 0);
+  const avgComboLength =
+    telemetry.avgComboLength !== undefined
+      ? round1(telemetry.avgComboLength)
+      : (derivedCombos?.avgComboLength ?? 0);
+
+  const guardDropsWhilePunching = safeNonNegativeInt(
+    telemetry.guardDropsWhilePunching,
+  );
+  const guardDropsIdle =
+    telemetry.guardDropsIdle !== undefined
+      ? safeNonNegativeInt(telemetry.guardDropsIdle)
+      : Math.max(0, guardDrops - guardDropsWhilePunching);
+
+  const dominantGuardDropSide: DominantGuardDropSide =
+    telemetry.dominantGuardDropSide === 'left' ||
+    telemetry.dominantGuardDropSide === 'right' ||
+    telemetry.dominantGuardDropSide === 'both' ||
+    telemetry.dominantGuardDropSide === 'none'
+      ? telemetry.dominantGuardDropSide
+      : leftGuardDrops === 0 && rightGuardDrops === 0
+        ? 'none'
+        : leftGuardDrops > rightGuardDrops
+          ? 'left'
+          : rightGuardDrops > leftGuardDrops
+            ? 'right'
+            : 'both';
+
+  const lateRoundGuardDrops = safeNonNegativeInt(telemetry.lateRoundGuardDrops);
+  const openingPacePpm =
+    telemetry.openingPacePpm !== undefined
+      ? round1(telemetry.openingPacePpm)
+      : earlyHalfPpm;
+  const finishPacePpm =
+    telemetry.finishPacePpm !== undefined
+      ? round1(telemetry.finishPacePpm)
+      : lateHalfPpm;
+  const midPacePpm =
+    telemetry.midPacePpm !== undefined
+      ? round1(telemetry.midPacePpm)
+      : round1((earlyHalfPpm + lateHalfPpm) / 2);
+
+  const fallbackHeadPct =
+    totalPunches === 0
+      ? 0
+      : headMovementRating === 'high'
+        ? 75
+        : headMovementRating === 'moderate'
+          ? 45
+          : 15;
+  const postComboHeadMovementPercent =
+    telemetry.postComboHeadMovementPercent !== undefined
+      ? round1(safePercent(telemetry.postComboHeadMovementPercent))
+      : fallbackHeadPct;
+
+  return {
+    roundDurationSeconds: safeNonNegativeInt(telemetry.roundDurationSeconds, 180),
+    elapsedSeconds,
+    worked: formatWorkedTime(elapsedSeconds),
+    totalPunches,
+    leftPunches,
+    rightPunches,
+    ppm: round1(telemetry.punchesPerMinute),
+    earlyHalfPpm,
+    lateHalfPpm,
+    paceDrop: round1(telemetry.paceDropOffPercent),
+    guardDiscipline,
+    guardDrops,
+    leftGuardDrops,
+    rightGuardDrops,
+    lulls: safeNonNegativeInt(telemetry.lullCount),
+    longestLull: round1(telemetry.longestLullSeconds),
+    headMovementRating,
+    comboCount,
+    longestCombo,
+    singleShotRatio,
+    avgComboLength,
+    guardDropsWhilePunching,
+    guardDropsIdle,
+    dominantGuardDropSide,
+    lateRoundGuardDrops,
+    openingPacePpm,
+    midPacePpm,
+    finishPacePpm,
+    postComboHeadMovementPercent,
+    keyMoments: sanitizeKeyMoments(telemetry.keyMoments),
+  };
+}
+
+function computeGrade(a: NormalizedAnalytics): string {
+  let score = 70;
+
+  if (a.ppm >= 55) {
     score += 12;
-  } else if (ppm >= 35) {
+  } else if (a.ppm >= 35) {
     score += 7;
-  } else if (totalPunches === 0) {
+  } else if (a.totalPunches === 0) {
     score -= 20;
-  } else if (ppm < 20) {
+  } else if (a.ppm < 20) {
     score -= 8;
   }
 
-  if (guardDiscipline >= 92) {
+  if (a.guardDiscipline >= 92) {
     score += 10;
-  } else if (guardDiscipline >= 80) {
+  } else if (a.guardDiscipline >= 80) {
     score += 4;
-  } else if (guardDiscipline < 65) {
+  } else if (a.guardDiscipline < 65) {
     score -= 12;
   }
 
-  if (telemetry.headMovementRating === 'high') {
+  if (a.headMovementRating === 'high') {
     score += 8;
-  } else if (telemetry.headMovementRating === 'moderate') {
+  } else if (a.headMovementRating === 'moderate') {
     score += 4;
   } else {
     score -= 6;
   }
 
-  if (paceDrop >= 30) {
+  if (a.comboCount >= 4 && a.singleShotRatio <= 0.45) {
+    score += 3;
+  } else if (a.totalPunches >= 8 && a.singleShotRatio >= 0.85) {
+    score -= 4;
+  }
+
+  if (a.guardDropsWhilePunching >= 3) {
+    score -= 4;
+  }
+
+  if (a.paceDrop >= 30) {
     score -= 8;
   }
-  score -= Math.min(12, lulls * 4);
+  score -= Math.min(12, a.lulls * 4);
 
   if (score >= 92) return 'A';
   if (score >= 86) return 'B+';
@@ -96,201 +386,335 @@ function computeGrade(telemetry: RoundTelemetry): string {
   return 'D';
 }
 
-function buildScorecard(telemetry: RoundTelemetry): RoundScorecard {
-  const headMovement =
-    telemetry.headMovementRating === 'high' ||
-    telemetry.headMovementRating === 'moderate' ||
-    telemetry.headMovementRating === 'low'
-      ? telemetry.headMovementRating
-      : 'low';
+function buildScorecard(
+  telemetry: RoundTelemetry,
+  a: NormalizedAnalytics = extractAnalytics(telemetry),
+): RoundScorecard {
   return {
     roundDurationSeconds: telemetry.roundDurationSeconds,
-    elapsedSeconds: round1(telemetry.elapsedSeconds),
-    totalPunches: Math.round(safeNonNegative(telemetry.totalPunches)),
-    leftPunches: Math.round(safeNonNegative(telemetry.leftPunches)),
-    rightPunches: Math.round(safeNonNegative(telemetry.rightPunches)),
-    punchesPerMinute: round1(telemetry.punchesPerMinute),
-    guardDisciplinePercent:
-      Math.round(safePercent(telemetry.guardDisciplinePercent, 100) * 10) / 10,
-    paceDropOffPercent: round1(telemetry.paceDropOffPercent),
-    guardDrops: Math.round(safeNonNegative(telemetry.guardDropCount)),
-    lulls: Math.round(safeNonNegative(telemetry.lullCount)),
-    headMovement,
-    grade: computeGrade(telemetry),
+    elapsedSeconds: a.elapsedSeconds,
+    totalPunches: a.totalPunches,
+    leftPunches: a.leftPunches,
+    rightPunches: a.rightPunches,
+    punchesPerMinute: a.ppm,
+    guardDisciplinePercent: a.guardDiscipline,
+    paceDropOffPercent: a.paceDrop,
+    guardDrops: a.guardDrops,
+    lulls: a.lulls,
+    headMovement: a.headMovementRating,
+    grade: computeGrade(a),
   };
 }
 
-function buildStrengths(telemetry: RoundTelemetry): string[] {
-  const strengths: string[] = [];
-  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
-  const ppm = safeNonNegative(telemetry.punchesPerMinute);
-  const guardDiscipline = safePercent(telemetry.guardDisciplinePercent, 100);
-  const paceDrop = safeNonNegative(telemetry.paceDropOffPercent);
+function formatGuardSideLabel(side: DominantGuardDropSide): string {
+  if (side === 'left') return 'left';
+  if (side === 'right') return 'right';
+  return 'lead and rear';
+}
 
-  if (guardDiscipline >= 85) {
+function buildStrengths(a: NormalizedAnalytics): string[] {
+  const strengths: string[] = [];
+
+  if (a.guardDiscipline >= 85 && a.guardDrops === 0) {
     strengths.push(
-      `Strong guard discipline at ${Math.round(guardDiscipline)}% with clean chin protection.`,
+      `Locked-in ${Math.round(a.guardDiscipline)}% guard discipline with zero chin-line drops.`,
+    );
+  } else if (a.guardDiscipline >= 85) {
+    strengths.push(
+      `Held ${Math.round(a.guardDiscipline)}% guard discipline across ${a.worked} (${a.guardDrops} brief ${a.guardDrops === 1 ? 'dip' : 'dips'}).`,
     );
   }
-  if (totalPunches > 0 && ppm >= 40) {
+
+  if (a.comboCount >= 2) {
     strengths.push(
-      `High work rate averaging ${Math.round(ppm)} punches per minute.`,
+      `Fired ${a.comboCount} combinations peaking at a ${a.longestCombo}-punch flurry (avg ${a.avgComboLength} punches at ${Math.round(a.ppm)} PPM).`,
+    );
+  } else if (a.totalPunches > 0 && a.ppm >= 40) {
+    strengths.push(
+      `High work rate averaging ${Math.round(a.ppm)} PPM (${a.leftPunches}L / ${a.rightPunches}R over ${a.worked}).`,
     );
   }
-  if (paceDrop <= 15 && totalPunches >= 10) {
+
+  if (
+    a.totalPunches >= 6 &&
+    a.finishPacePpm >= a.openingPacePpm * 1.15 &&
+    a.finishPacePpm >= 20
+  ) {
     strengths.push(
-      `Steady pacing throughout the round with only ${Math.round(paceDrop)}% drop-off.`,
+      `Closed strong at ${Math.round(a.finishPacePpm)} PPM in the final third (up from ${Math.round(a.openingPacePpm)} PPM opening).`,
+    );
+  } else if (a.totalPunches >= 10 && a.paceDrop <= 15) {
+    strengths.push(
+      `Consistent three-phase output (${Math.round(a.openingPacePpm)}/${Math.round(a.midPacePpm)}/${Math.round(a.finishPacePpm)} PPM) with only ${Math.round(a.paceDrop)}% drop-off.`,
     );
   }
-  if (telemetry.headMovementRating !== 'low') {
+
+  if (a.totalPunches >= 4 && a.postComboHeadMovementPercent >= 60) {
     strengths.push(
-      `${telemetry.headMovementRating === 'high' ? 'Active' : 'Consistent'} head movement off the center line.`,
+      `Cleared the center line after ${Math.round(a.postComboHeadMovementPercent)}% of punch exchanges.`,
+    );
+  } else if (a.headMovementRating !== 'low') {
+    strengths.push(
+      `${a.headMovementRating === 'high' ? 'Active' : 'Consistent'} head movement off the center line.`,
     );
   }
 
   if (strengths.length === 0) {
     strengths.push(
-      totalPunches > 0
-        ? `Completed ${formatWorkedTime(telemetry.elapsedSeconds)} and landed ${pluralizePunches(totalPunches)}.`
-        : `Completed ${formatWorkedTime(telemetry.elapsedSeconds)} of ring time — ready to turn up the output.`,
+      a.totalPunches > 0
+        ? `Worked ${a.worked} throwing ${pluralizePunches(a.totalPunches)} (${a.leftPunches}L / ${a.rightPunches}R at ${Math.round(a.ppm)} PPM).`
+        : `Completed ${a.worked} of ring positioning with ${Math.round(a.guardDiscipline)}% guard height.`,
     );
   }
 
   return strengths.slice(0, 3);
 }
 
-function buildImprovements(telemetry: RoundTelemetry): string[] {
+function buildImprovements(a: NormalizedAnalytics): string[] {
   const focuses: string[] = [];
-  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
-  const guardDrops = Math.round(safeNonNegative(telemetry.guardDropCount));
-  const leftGuardDrops = Math.round(safeNonNegative(telemetry.leftGuardDropCount));
-  const rightGuardDrops = Math.round(safeNonNegative(telemetry.rightGuardDropCount));
-  const guardDiscipline = safePercent(telemetry.guardDisciplinePercent, 100);
-  const paceDrop = safeNonNegative(telemetry.paceDropOffPercent);
-  const lulls = Math.round(safeNonNegative(telemetry.lullCount));
 
-  if (guardDrops > 0 || guardDiscipline < 85) {
-    const worseSide =
-      leftGuardDrops > rightGuardDrops
-        ? 'left'
-        : rightGuardDrops > leftGuardDrops
-          ? 'right'
-          : 'rear and lead';
+  if (a.guardDropsWhilePunching > 0) {
+    if (a.dominantGuardDropSide === 'right') {
+      focuses.push(
+        `Your right hand dropped ${a.rightGuardDrops} ${a.rightGuardDrops === 1 ? 'time' : 'times'} while throwing your jab—a counter hook will catch you there; glue your right glove to your cheekbone on every jab.`,
+      );
+    } else if (a.dominantGuardDropSide === 'left') {
+      focuses.push(
+        `Your left hand dropped ${a.leftGuardDrops} ${a.leftGuardDrops === 1 ? 'time' : 'times'} while throwing your cross—a counter right hook will find your chin; pull your lead hand to your cheek on every cross.`,
+      );
+    } else {
+      focuses.push(
+        `Your non-punching hand dropped ${a.guardDropsWhilePunching} ${a.guardDropsWhilePunching === 1 ? 'time' : 'times'} mid-punch—a check hook catches that opening; anchor your idle glove to your cheekbone.`,
+      );
+    }
+  } else if (
+    a.lateRoundGuardDrops >= 2 ||
+    (a.lateRoundGuardDrops > 0 && a.lateRoundGuardDrops >= a.guardDrops / 2)
+  ) {
     focuses.push(
-      `Snap your ${worseSide} hand back to chin height immediately after every punch.`,
+      `Your ${formatGuardSideLabel(a.dominantGuardDropSide)} guard slipped ${a.lateRoundGuardDrops} ${a.lateRoundGuardDrops === 1 ? 'time' : 'times'} in the final third when fatigue hit—drill 30-second high-guard intervals at round end.`,
+    );
+  } else if (a.guardDrops > 0 || a.guardDiscipline < 85) {
+    focuses.push(
+      `Your ${formatGuardSideLabel(a.dominantGuardDropSide)} hand drifted low ${a.guardDrops} ${a.guardDrops === 1 ? 'time' : 'times'} (${Math.round(a.guardDiscipline)}% guard)—leaving your chin open to counters; snap every punch back to cheek height.`,
     );
   }
 
-  if (paceDrop >= 25) {
+  if (a.totalPunches >= 5 && (a.singleShotRatio >= 0.65 || a.comboCount === 0)) {
+    const pct = Math.round(a.singleShotRatio * 100);
     focuses.push(
-      `Manage pacing late in the round to cut the ${Math.round(paceDrop)}% output drop-off.`,
+      `${pct}% of your ${a.totalPunches} punches were single shots—chain your jab into a 1-2-3 instead of resetting after one punch.`,
     );
   }
 
-  if (telemetry.headMovementRating === 'low') {
+  if (
+    a.openingPacePpm > 0 &&
+    a.midPacePpm > 0 &&
+    a.midPacePpm < a.openingPacePpm * 0.6 &&
+    a.finishPacePpm >= a.midPacePpm * 1.15
+  ) {
     focuses.push(
-      'Add slips and rolls off the center line after throwing combinations.',
+      `Mid-round fade down to ${Math.round(a.midPacePpm)} PPM (from ${Math.round(a.openingPacePpm)} opening)—throw double jabs through the middle third to bridge your tempo.`,
+    );
+  } else if (a.paceDrop >= 25) {
+    focuses.push(
+      `Output dropped ${Math.round(a.paceDrop)}% (${Math.round(a.earlyHalfPpm)} to ${Math.round(a.lateHalfPpm)} PPM)—pace your opening burst so you finish the final third above ${Math.round(a.earlyHalfPpm)} PPM.`,
+    );
+  } else if (
+    a.totalPunches >= 4 &&
+    a.openingPacePpm > 0 &&
+    a.finishPacePpm > a.openingPacePpm * 1.5 &&
+    a.openingPacePpm < 20
+  ) {
+    focuses.push(
+      `Cold ${Math.round(a.openingPacePpm)} PPM start before surging to ${Math.round(a.finishPacePpm)} PPM—establish range with a sharp 1-2 inside the first 10 seconds.`,
     );
   }
 
-  if (lulls > 0 || totalPunches === 0) {
+  if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
     focuses.push(
-      'Use active feints and single jabs to eliminate 5-second lulls.',
+      `Your head froze on the center line after ${Math.round(100 - a.postComboHeadMovementPercent)}% of exchanges—exit every 2-3 punch combo with an immediate slip or roll.`,
+    );
+  } else if (a.headMovementRating === 'low') {
+    focuses.push(
+      'Your head stayed static on the center line—slip off the line or roll under after every combination.',
+    );
+  }
+
+  if (a.lulls > 0 || a.totalPunches === 0) {
+    const lullNote =
+      a.lulls > 0
+        ? `your ${Math.round(a.longestLull)}s inactivity lull`
+        : 'the zero-punch start';
+    focuses.push(
+      `Eliminate ${lullNote} by feinting and popping a probing jab every 2–3 seconds.`,
     );
   }
 
   if (focuses.length === 0) {
     focuses.push(
-      'Keep chaining 3-punch combinations with sharp exits off the angle.',
+      'Chain 3-4 punch combinations off your double jab and pivot out 45 degrees on every exit.',
     );
   }
 
   return focuses.slice(0, 2);
 }
 
-function buildHeadline(telemetry: RoundTelemetry, grade: string): string {
-  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
-  if (totalPunches === 0) {
-    return `Round Complete (${grade}) — Find Your Rhythm`;
+function buildHeadline(a: NormalizedAnalytics, grade: string): string {
+  if (a.totalPunches === 0) {
+    return `Zero Output (${grade}) — Establish Your Jab`;
+  }
+  if (a.guardDropsWhilePunching >= 2) {
+    return `Guard Leak on Entries (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.guardDiscipline)}% Guard)`;
+  }
+  if (a.lateRoundGuardDrops >= 2) {
+    return `Late-Round Guard Fade (${grade}) — ${pluralizePunches(a.totalPunches)}`;
+  }
+  if (a.comboCount >= 4 && a.longestCombo >= 3) {
+    return `${a.longestCombo}-Punch Flurries (${grade}) — ${pluralizePunches(a.totalPunches)} at ${Math.round(a.ppm)} PPM`;
+  }
+  if (a.totalPunches >= 6 && a.singleShotRatio >= 0.7) {
+    return `Single-Shot Rhythm (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.singleShotRatio * 100)}% Singles)`;
+  }
+  if (a.finishPacePpm > a.openingPacePpm * 1.15 && a.finishPacePpm >= 25) {
+    return `Strong Final Kick (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.finishPacePpm)} PPM Finish)`;
+  }
+  if (a.paceDrop >= 30) {
+    return `Fast Start, Late Fade (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.paceDrop)}% Drop)`;
   }
   if (grade === 'A' || grade === 'B+') {
-    return `Sharp Round (${grade}) — ${pluralizePunches(totalPunches)} Landed`;
+    return `Sharp Round (${grade}) — ${pluralizePunches(a.totalPunches)} at ${Math.round(a.ppm)} PPM`;
   }
-  return `Solid Effort (${grade}) — ${totalPunches} Total ${totalPunches === 1 ? 'Punch' : 'Punches'}`;
+  return `Round Report (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.guardDiscipline)}% Guard)`;
 }
 
 function buildSpokenScript(
-  telemetry: RoundTelemetry,
+  a: NormalizedAnalytics,
   persona: VoicePersonaId,
-  improvements: string[],
 ): string {
-  const worked = formatWorkedTime(telemetry.elapsedSeconds);
-  const totalPunches = Math.round(safeNonNegative(telemetry.totalPunches));
-  const leftPunches = Math.round(safeNonNegative(telemetry.leftPunches));
-  const rightPunches = Math.round(safeNonNegative(telemetry.rightPunches));
-  const guardPct = Math.round(safePercent(telemetry.guardDisciplinePercent, 100));
-  const paceDrop = Math.round(safeNonNegative(telemetry.paceDropOffPercent));
-  const headLabel = telemetry.headMovementRating;
-  const guardDrops = Math.round(safeNonNegative(telemetry.guardDropCount));
-  const lulls = Math.round(safeNonNegative(telemetry.lullCount));
+  const guardPct = Math.round(a.guardDiscipline);
+  const paceDrop = Math.round(a.paceDrop);
+  const singlePct = Math.round(a.singleShotRatio * 100);
 
-  const focusPhrase =
-    guardDrops > 0 || guardPct < 85
-      ? 'snap that guard straight back to your chin'
-      : paceDrop >= 25
-        ? 'keep your late-round pace steady'
-        : headLabel === 'low'
-          ? 'slip off the center line after punching'
-          : 'keep chaining crisp combinations off the angle';
+  let outputClause: string;
+  if (a.totalPunches === 0) {
+    outputClause = `In ${a.worked} you landed zero punches with ${a.lulls} ${a.lulls === 1 ? 'lull' : 'lulls'}, letting range slip away.`;
+  } else if (a.comboCount >= 2) {
+    outputClause = `In ${a.worked} you threw ${pluralizePunches(a.totalPunches)}, ${a.leftPunches} left and ${a.rightPunches} right, firing ${a.comboCount} combos up to ${a.longestCombo} straight.`;
+  } else if (a.totalPunches >= 5 && a.singleShotRatio >= 0.65) {
+    outputClause = `In ${a.worked} you threw ${pluralizePunches(a.totalPunches)}, ${a.leftPunches} left and ${a.rightPunches} right, with ${singlePct} percent single shots.`;
+  } else {
+    outputClause = `In ${a.worked} you threw ${pluralizePunches(a.totalPunches)}, ${a.leftPunches} left and ${a.rightPunches} right, holding ${Math.round(a.ppm)} a minute.`;
+  }
 
-  const secondaryFocus =
-    improvements.length > 1 && headLabel === 'low' && guardPct < 85
-      ? ' and move your head after combos'
-      : improvements.length > 1 && lulls > 0
-        ? ' and cut out the mid-round lulls'
-        : '';
+  let guardClause: string;
+  if (a.guardDropsWhilePunching > 0 && a.dominantGuardDropSide === 'right') {
+    guardClause = `Your right hand dropped ${a.rightGuardDrops} times on your jab—a counter hook catches you there.`;
+  } else if (a.guardDropsWhilePunching > 0 && a.dominantGuardDropSide === 'left') {
+    guardClause = `Your left hand dropped ${a.leftGuardDrops} times on your cross—watch the counter right.`;
+  } else if (a.guardDropsWhilePunching > 0) {
+    guardClause = `Your free hand dropped ${a.guardDropsWhilePunching} times mid-punch, leaving your chin exposed.`;
+  } else if (a.lateRoundGuardDrops >= 2) {
+    guardClause = `Fatigue dropped your guard ${a.lateRoundGuardDrops} times in the final third at ${guardPct} percent.`;
+  } else if (a.guardDrops > 0 || guardPct < 85) {
+    const sideWord =
+      a.dominantGuardDropSide === 'left'
+        ? 'left'
+        : a.dominantGuardDropSide === 'right'
+          ? 'right'
+          : 'chin-line';
+    guardClause = `Guard held ${guardPct} percent with ${a.guardDrops} ${sideWord} drops.`;
+  } else {
+    guardClause = `Guard stayed locked at ${guardPct} percent.`;
+  }
+
+  let secondClause: string;
+  if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
+    secondClause = 'Your head froze on the center line after punching.';
+  } else if (paceDrop >= 25) {
+    secondClause = `Pace fell ${paceDrop} percent from ${Math.round(a.earlyHalfPpm)} to ${Math.round(a.lateHalfPpm)} a minute.`;
+  } else if (a.totalPunches >= 6 && a.finishPacePpm > a.openingPacePpm * 1.15) {
+    secondClause = `Strong ${Math.round(a.finishPacePpm)} PPM finish after a ${Math.round(a.openingPacePpm)} opening.`;
+  } else if (a.lulls > 0) {
+    secondClause = `You stalled into a ${Math.round(a.longestLull)}-second lull.`;
+  } else if (a.totalPunches === 0) {
+    secondClause = `Head movement stayed ${a.headMovementRating} on the center line.`;
+  } else {
+    secondClause = `Head movement stayed ${a.headMovementRating} with clean exits.`;
+  }
+
+  let drillClause: string;
+  if (a.guardDropsWhilePunching > 0) {
+    const hand =
+      a.dominantGuardDropSide === 'right'
+        ? 'right'
+        : a.dominantGuardDropSide === 'left'
+          ? 'left'
+          : 'non-punching';
+    drillClause = `glue your ${hand} glove to your cheekbone on every punch`;
+  } else if (a.guardDrops > 0 || guardPct < 85) {
+    drillClause = 'snap every punch straight back to chin height';
+  } else if (a.totalPunches >= 5 && a.singleShotRatio >= 0.65) {
+    drillClause = 'chain your jab into a 1-2-3 instead of resetting';
+  } else if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
+    drillClause = 'exit every combo with a sharp slip or roll';
+  } else if (paceDrop >= 25) {
+    drillClause = 'keep double jabs snapping in the final minute';
+  } else if (a.lulls > 0 || a.totalPunches === 0) {
+    drillClause = 'touch with a probe jab every two seconds and step off an angle';
+  } else {
+    drillClause = 'double up your jab into three-punch flurries and pivot off';
+  }
 
   if (persona === 'old_school_cornerman') {
     return (
-      `Time, kid! In ${worked} you threw ${pluralizePunches(totalPunches)}, ` +
-      `${leftPunches} left and ${rightPunches} right. ` +
-      `Guard held at ${guardPct} percent with ${paceDrop} percent pace drop-off ` +
-      `and ${headLabel} head movement. Next round, ${focusPhrase}${secondaryFocus}. ` +
-      `Deep breath, water up, back to work.`
+      `Time, kid! ${outputClause} ${guardClause} ${secondClause} ` +
+      `Next round, ${drillClause}. Water up, stay mean.`
     );
   }
 
   if (persona === 'calm_technician') {
     return (
-      `Round complete at ${worked}. Output totaled ${pluralizePunches(totalPunches)} ` +
-      `with ${leftPunches} left and ${rightPunches} right. ` +
-      `Guard discipline scored ${guardPct} percent, pace drop-off was ${paceDrop} percent, ` +
-      `and head movement rated ${headLabel}. Next round priority: ${focusPhrase}${secondaryFocus}.`
+      `Round audit at ${a.worked}. ${outputClause} ${guardClause} ${secondClause} ` +
+      `Next-round protocol: ${drillClause}.`
+    );
+  }
+
+  if (persona === 'default_female') {
+    return (
+      `Corner time! ${outputClause} ${guardClause} ${secondClause} ` +
+      `Next round, ${drillClause}. Keep your poise.`
+    );
+  }
+
+  if (persona === 'custom') {
+    return (
+      `Corner report at ${a.worked}. ${outputClause} ${guardClause} ${secondClause} ` +
+      `Next round, ${drillClause}. Stay sharp.`
     );
   }
 
   return (
-    `Great round! Over ${worked} you threw ${pluralizePunches(totalPunches)}, ` +
-    `${leftPunches} left and ${rightPunches} right. ` +
-    `Your guard discipline was ${guardPct} percent with ${paceDrop} percent pace drop-off ` +
-    `and ${headLabel} head movement. Next round, ${focusPhrase}${secondaryFocus} — stay sharp!`
+    `Eyes on me! ${outputClause} ${guardClause} ${secondClause} ` +
+    `Next round, ${drillClause}. Back to work.`
   );
 }
 
 /**
- * Offline, deterministic Loop-2 summary adapter generating a 15–25s (~40–65 word)
- * cornerman breakdown and structured scorecard directly from `RoundTelemetry`.
+ * Offline, deterministic Loop-2 summary adapter generating a 15–25s (~45–70 word)
+ * fight-specific cornerman breakdown and structured scorecard directly from `RoundTelemetry`.
  */
 export class DeterministicSummaryAdapter implements SummaryAdapter {
   readonly id = 'deterministic';
 
   async generateSummary(request: SummaryRequest): Promise<CornermanSummary> {
     const { telemetry, persona } = request;
-    const scorecard = buildScorecard(telemetry);
-    const strengths = buildStrengths(telemetry);
-    const improvements = buildImprovements(telemetry);
-    const headline = buildHeadline(telemetry, scorecard.grade ?? 'B');
-    const spokenText = buildSpokenScript(telemetry, persona, improvements);
+    const analytics = extractAnalytics(telemetry);
+    const scorecard = buildScorecard(telemetry, analytics);
+    const strengths = buildStrengths(analytics);
+    const improvements = buildImprovements(analytics);
+    const headline = buildHeadline(analytics, scorecard.grade ?? 'B');
+    const spokenText = buildSpokenScript(analytics, persona);
 
     return {
       headline,

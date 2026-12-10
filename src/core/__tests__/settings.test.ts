@@ -98,6 +98,14 @@ describe('migrateSettings', () => {
       voiceEnabled: false,
     });
 
+    // Supports custom integer round durations across 10..600 seconds
+    for (const customSeconds of [10, 15, 45, 60, 90, 120, 180, 240, 600]) {
+      expect(
+        migrateSettings({ roundDurationSeconds: customSeconds })
+          .roundDurationSeconds,
+      ).toBe(customSeconds);
+    }
+
     // Backwards-compatible v1 stored settings without voiceBackend default cleanly to 'auto'
     expect(
       migrateSettings({
@@ -176,22 +184,25 @@ describe('migrateSettings', () => {
     expect(result.voicePersona).toBe('old_school_cornerman');
   });
 
-  it('falls back to defaults for out-of-range durations, unknown personas, and corrupt fields', () => {
-    const badDurations: unknown[] = [
-      0,
-      -60,
-      45,
-      90,
-      240,
-      180.5,
+  it('rounds/clamps finite durations into 10..600 and falls back to defaults for non-finite durations, unknown personas, and corrupt fields', () => {
+    expect(migrateSettings({ roundDurationSeconds: 0 }).roundDurationSeconds).toBe(10);
+    expect(migrateSettings({ roundDurationSeconds: -60 }).roundDurationSeconds).toBe(10);
+    expect(migrateSettings({ roundDurationSeconds: 9 }).roundDurationSeconds).toBe(10);
+    expect(migrateSettings({ roundDurationSeconds: 44.6 }).roundDurationSeconds).toBe(45);
+    expect(migrateSettings({ roundDurationSeconds: 180.5 }).roundDurationSeconds).toBe(181);
+    expect(migrateSettings({ roundDurationSeconds: 601 }).roundDurationSeconds).toBe(600);
+    expect(migrateSettings({ roundDurationSeconds: 999 }).roundDurationSeconds).toBe(600);
+
+    const invalidNonNumericDurations: unknown[] = [
       NaN,
       Infinity,
       -Infinity,
       '180',
       null,
+      {},
     ];
 
-    for (const badDuration of badDurations) {
+    for (const badDuration of invalidNonNumericDurations) {
       expect(
         migrateSettings({ roundDurationSeconds: badDuration }).roundDurationSeconds,
       ).toBe(DEFAULT_SETTINGS.roundDurationSeconds);
@@ -427,7 +438,7 @@ describe('loadSettings & saveSettings', () => {
     });
   });
 
-  it('sanitizes invalid fields before saving to storage', () => {
+  it('sanitizes and clamps invalid fields before saving to storage', () => {
     const storage = createMemoryStorage();
     const dirty = {
       version: 1,
@@ -441,6 +452,17 @@ describe('loadSettings & saveSettings', () => {
     } as unknown as UserSettings;
 
     expect(saveSettings(dirty, storage)).toBe(true);
+    expect(loadSettings(storage)).toEqual({
+      ...DEFAULT_SETTINGS,
+      roundDurationSeconds: 600,
+      recordRound: true,
+    });
+
+    const nonFiniteDirty = {
+      ...dirty,
+      roundDurationSeconds: NaN,
+    } as unknown as UserSettings;
+    expect(saveSettings(nonFiniteDirty, storage)).toBe(true);
     expect(loadSettings(storage)).toEqual({
       ...DEFAULT_SETTINGS,
       recordRound: true,

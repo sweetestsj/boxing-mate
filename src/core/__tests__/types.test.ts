@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   CUE_PRIORITY_RANK,
+  MAX_ROUND_DURATION_SECONDS,
+  MIN_ROUND_DURATION_SECONDS,
   POSE_LANDMARK,
   ROUND_DURATIONS_SECONDS,
+  ROUND_DURATION_PRESETS_SECONDS,
   VOICE_PERSONA_IDS,
+  normalizeRoundDurationSeconds,
 } from '../types';
 
 describe('core domain constants', () => {
@@ -32,7 +36,11 @@ describe('core domain constants', () => {
   });
 
   it('exposes canonical frozen round durations, voice persona IDs, landmarks, and ranks', () => {
+    expect(MIN_ROUND_DURATION_SECONDS).toBe(10);
+    expect(MAX_ROUND_DURATION_SECONDS).toBe(600);
+    expect(ROUND_DURATION_PRESETS_SECONDS).toEqual([60, 120, 180]);
     expect(ROUND_DURATIONS_SECONDS).toEqual([60, 120, 180]);
+    expect(ROUND_DURATIONS_SECONDS).toBe(ROUND_DURATION_PRESETS_SECONDS);
     expect(VOICE_PERSONA_IDS).toEqual([
       'default_male',
       'default_female',
@@ -41,8 +49,24 @@ describe('core domain constants', () => {
       'custom',
     ]);
     expect(Object.isFrozen(POSE_LANDMARK)).toBe(true);
+    expect(Object.isFrozen(ROUND_DURATION_PRESETS_SECONDS)).toBe(true);
     expect(Object.isFrozen(ROUND_DURATIONS_SECONDS)).toBe(true);
     expect(Object.isFrozen(VOICE_PERSONA_IDS)).toBe(true);
     expect(Object.isFrozen(CUE_PRIORITY_RANK)).toBe(true);
+  });
+
+  it('normalizes round durations into integer [10, 600] and rejects non-finite or non-numeric inputs to fallback', () => {
+    expect(normalizeRoundDurationSeconds(10)).toBe(10);
+    expect(normalizeRoundDurationSeconds(45)).toBe(45);
+    expect(normalizeRoundDurationSeconds(600)).toBe(600);
+    expect(normalizeRoundDurationSeconds(44.6)).toBe(45);
+    expect(normalizeRoundDurationSeconds(44.4)).toBe(44);
+    expect(normalizeRoundDurationSeconds(0)).toBe(10);
+    expect(normalizeRoundDurationSeconds(-30)).toBe(10);
+    expect(normalizeRoundDurationSeconds(999)).toBe(600);
+    expect(normalizeRoundDurationSeconds(NaN)).toBe(180);
+    expect(normalizeRoundDurationSeconds(Infinity)).toBe(180);
+    expect(normalizeRoundDurationSeconds(-Infinity, 120)).toBe(120);
+    expect(normalizeRoundDurationSeconds('45', 90)).toBe(90);
   });
 });

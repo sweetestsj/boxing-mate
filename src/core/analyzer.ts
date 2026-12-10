@@ -1,7 +1,8 @@
 import {
   POSE_LANDMARK,
-  ROUND_DURATIONS_SECONDS,
+  normalizeRoundDurationSeconds,
   type CoachingCue,
+  type DominantGuardDropSide,
   type GuardDropEvent,
   type HeadMovementRating,
   type PoseFrame,
@@ -9,6 +10,7 @@ import {
   type PunchEvent,
   type PunchSide,
   type RoundDurationSeconds,
+  type RoundKeyMoment,
   type RoundTelemetry,
 } from './types.js';
 
@@ -17,6 +19,12 @@ export const DEFAULT_LULL_THRESHOLD_MS = 5000;
 export const DEFAULT_HEAD_WINDOW_MS = 3000;
 export const DEFAULT_MIN_VISIBILITY = 0.45;
 export const DEFAULT_MAX_FRAME_GAP_MS = 1500;
+
+export const COMBO_GAP_MS = 900;
+export const GUARD_DROP_PUNCHING_WINDOW_MS = 650;
+export const POST_COMBO_HEAD_WINDOW_MS = 800;
+export const SINGLE_SHOT_CUE_STREAK = 4;
+export const MAX_KEY_MOMENTS = 6;
 
 const MIN_EFFECTIVE_ELAPSED_MS = 1;
 const MIN_SHOULDER_WIDTH = 0.03;
@@ -33,6 +41,10 @@ const HEAD_HIGH_VARIANCE_THRESHOLD = 0.015;
 const HEAD_MIN_WINDOW_SPAN_MS = 2000;
 const HEAD_MIN_SAMPLES = 5;
 const HEAD_CENTER_LINE_OFFSET = 0.18;
+const POST_COMBO_HEAD_DISP_THRESHOLD = 0.10;
+const POST_COMBO_HEAD_EXCURSION_THRESHOLD = 0.12;
+const POST_COMBO_CUE_WINDOW_MS = 3000;
+const LATE_ROUND_START_FRACTION = 0.7;
 
 const POSITIVE_WINDOW_MS = 8000;
 const POSITIVE_MIN_RECENT_PUNCHES = 4;
@@ -51,8 +63,11 @@ interface ArmTrackingState {
   phase: 'retracted' | 'extended';
   lastWrist: PoseLandmark | null;
   lastPunchActiveOffsetMs: number | null;
+  lastPunchSegmentId: number | null;
   dropCandidateActiveStartMs: number | null;
+  dropCandidateSegmentId: number | null;
   dropActive: boolean;
+  dropActiveWhilePunching: boolean;
   activeDropEventIndex: number | null;
   dropCountedInDisciplineMs: number;
 }
@@ -63,13 +78,53 @@ interface HeadSample {
   normY: number;
 }
 
+interface PunchRecord {
+  activeOffsetMs: number;
+  side: PunchSide;
+  segmentId: number;
+}
+
+interface GuardDropRecord {
+  activeOffsetMs: number;
+  side: PunchSide;
+  durationMs: number;
+  whilePunching: boolean;
+}
+
+interface LullRecord {
+  startActiveMs: number;
+  durationMs: number;
+}
+
+interface PunchExchangeState {
+  startActiveMs: number;
+  endActiveMs: number;
+  segmentId: number;
+  punchCount: number;
+  baseNormX: number;
+  baseNormY: number;
+  movedAfterLastPunch: boolean;
+  postFramesCount: number;
+  gapInterrupted: boolean;
+  finalizedForStreak: boolean;
+}
+
+interface CompletedExchange {
+  startActiveMs: number;
+  endActiveMs: number;
+  moved: boolean;
+}
+
 function createInitialArmState(): ArmTrackingState {
   return {
     phase: 'retracted',
     lastWrist: null,
     lastPunchActiveOffsetMs: null,
+    lastPunchSegmentId: null,
     dropCandidateActiveStartMs: null,
+    dropCandidateSegmentId: null,
     dropActive: false,
+    dropActiveWhilePunching: false,
     activeDropEventIndex: null,
     dropCountedInDisciplineMs: 0,
   };
@@ -79,20 +134,15 @@ function clearTransientArmTracking(arm: ArmTrackingState): void {
   arm.phase = 'retracted';
   arm.lastWrist = null;
   arm.dropCandidateActiveStartMs = null;
+  arm.dropCandidateSegmentId = null;
   arm.dropActive = false;
+  arm.dropActiveWhilePunching = false;
   arm.activeDropEventIndex = null;
   arm.dropCountedInDisciplineMs = 0;
 }
 
 function resolveDuration(candidate: unknown): RoundDurationSeconds {
-  if (
-    typeof candidate === 'number' &&
-    Number.isFinite(candidate) &&
-    (ROUND_DURATIONS_SECONDS as readonly number[]).includes(candidate)
-  ) {
-    return candidate as RoundDurationSeconds;
-  }
-  return 180;
+  return normalizeRoundDurationSeconds(candidate, 180);
 }
 
 function isValidLandmark(
@@ -189,16 +239,19 @@ export class BoxingAnalyzer {
   private activeElapsedMs = 0;
   private lastActivityActiveOffsetMs = 0;
   private hasPauseBreak = false;
+  private trackingSegmentId = 0;
 
   private leftArm: ArmTrackingState = createInitialArmState();
   private rightArm: ArmTrackingState = createInitialArmState();
 
   private punchEvents: PunchEvent[] = [];
   private punchActiveOffsetsMs: number[] = [];
+  private punchRecords: PunchRecord[] = [];
   private leftPunches = 0;
   private rightPunches = 0;
 
   private guardDropEvents: GuardDropEvent[] = [];
+  private guardDropRecords: GuardDropRecord[] = [];
   private leftGuardDropCount = 0;
   private rightGuardDropCount = 0;
   private evaluatedHandSlotMs = 0;
@@ -207,11 +260,17 @@ export class BoxingAnalyzer {
   private lullActive = false;
   private lullCount = 0;
   private longestLullSeconds = 0;
+  private lullRecords: LullRecord[] = [];
 
   private headSamples: HeadSample[] = [];
   private latestHeadVariance = 0;
   private headVarianceSum = 0;
   private headVarianceObservations = 0;
+  private firstStaticHeadOffsetMs: number | null = null;
+
+  private currentExchange: PunchExchangeState | null = null;
+  private completedExchanges: CompletedExchange[] = [];
+  private consecutiveSingleShots = 0;
 
   private cuesDelivered: CoachingCue[] = [];
   private cueSequence = 0;
@@ -253,13 +312,16 @@ export class BoxingAnalyzer {
 
   /**
    * Signals an explicit pause / tracking break so the next resumed frame does not
-   * bridge transient guard drops, velocity spikes, or rolling head samples across the pause.
+   * bridge transient guard drops, velocity spikes, combos, or rolling head samples across the pause.
    */
   notifyPause(): void {
     this.hasPauseBreak = true;
     clearTransientArmTracking(this.leftArm);
     clearTransientArmTracking(this.rightArm);
     this.headSamples = [];
+    if (this.currentExchange) {
+      this.currentExchange.gapInterrupted = true;
+    }
   }
 
   /**
@@ -273,13 +335,16 @@ export class BoxingAnalyzer {
     this.activeElapsedMs = 0;
     this.lastActivityActiveOffsetMs = 0;
     this.hasPauseBreak = false;
+    this.trackingSegmentId = 0;
     this.leftArm = createInitialArmState();
     this.rightArm = createInitialArmState();
     this.punchEvents = [];
     this.punchActiveOffsetsMs = [];
+    this.punchRecords = [];
     this.leftPunches = 0;
     this.rightPunches = 0;
     this.guardDropEvents = [];
+    this.guardDropRecords = [];
     this.leftGuardDropCount = 0;
     this.rightGuardDropCount = 0;
     this.evaluatedHandSlotMs = 0;
@@ -287,10 +352,15 @@ export class BoxingAnalyzer {
     this.lullActive = false;
     this.lullCount = 0;
     this.longestLullSeconds = 0;
+    this.lullRecords = [];
     this.headSamples = [];
     this.latestHeadVariance = 0;
     this.headVarianceSum = 0;
     this.headVarianceObservations = 0;
+    this.firstStaticHeadOffsetMs = null;
+    this.currentExchange = null;
+    this.completedExchanges = [];
+    this.consecutiveSingleShots = 0;
     this.cuesDelivered = [];
     this.cueSequence = 0;
   }
@@ -361,9 +431,15 @@ export class BoxingAnalyzer {
     this.hasPauseBreak = false;
 
     if (isTrackingGap) {
+      this.trackingSegmentId += 1;
       clearTransientArmTracking(this.leftArm);
       clearTransientArmTracking(this.rightArm);
       this.headSamples = [];
+      if (this.currentExchange) {
+        this.currentExchange.gapInterrupted = true;
+        this.finalizeExchange(this.currentExchange, this.activeElapsedMs);
+        this.currentExchange = null;
+      }
     }
 
     const dtMs = isTrackingGap ? 0 : rawDtMs;
@@ -376,6 +452,8 @@ export class BoxingAnalyzer {
     const shoulderMidX = (leftShoulder.x + rightShoulder.x) / 2;
     const shoulderMidY = (leftShoulder.y + rightShoulder.y) / 2;
     const chinY = nose.y + (shoulderMidY - nose.y) * 0.45;
+    const normNoseX = (nose.x - shoulderMidX) / shoulderWidth;
+    const normNoseY = (nose.y - shoulderMidY) / shoulderWidth;
 
     const candidates: CoachingCue[] = [];
 
@@ -395,6 +473,11 @@ export class BoxingAnalyzer {
       this.leftPunches += 1;
       this.punchEvents.push(leftPunch);
       this.punchActiveOffsetsMs.push(activeNowMs);
+      this.punchRecords.push({
+        activeOffsetMs: activeNowMs,
+        side: 'left',
+        segmentId: this.trackingSegmentId,
+      });
       this.lastActivityActiveOffsetMs = activeNowMs;
       this.lullActive = false;
     }
@@ -414,9 +497,16 @@ export class BoxingAnalyzer {
       this.rightPunches += 1;
       this.punchEvents.push(rightPunch);
       this.punchActiveOffsetsMs.push(activeNowMs);
+      this.punchRecords.push({
+        activeOffsetMs: activeNowMs,
+        side: 'right',
+        segmentId: this.trackingSegmentId,
+      });
       this.lastActivityActiveOffsetMs = activeNowMs;
       this.lullActive = false;
     }
+
+    const punchesThisFrame = (leftPunch ? 1 : 0) + (rightPunch ? 1 : 0);
 
     // 2. Guard discipline (non-punching hand dropping below chin/shoulder threshold)
     const leftGuardCue = this.updateArmGuard(
@@ -459,6 +549,12 @@ export class BoxingAnalyzer {
       if (!this.lullActive) {
         this.lullActive = true;
         this.lullCount += 1;
+        this.lullRecords.push({
+          startActiveMs: this.lastActivityActiveOffsetMs,
+          durationMs: inactivityMs,
+        });
+      } else if (this.lullRecords.length > 0) {
+        this.lullRecords[this.lullRecords.length - 1].durationMs = inactivityMs;
       }
       candidates.push(
         this.createCue(
@@ -471,9 +567,101 @@ export class BoxingAnalyzer {
       );
     }
 
+    // 3b. Combo/single-shot exchange tracking & post-combo head exit detection
+    if (punchesThisFrame > 0) {
+      if (
+        this.currentExchange &&
+        !this.currentExchange.gapInterrupted &&
+        this.currentExchange.segmentId === this.trackingSegmentId &&
+        activeNowMs - this.currentExchange.endActiveMs <= COMBO_GAP_MS
+      ) {
+        this.currentExchange.endActiveMs = activeNowMs;
+        this.currentExchange.punchCount += punchesThisFrame;
+        this.currentExchange.baseNormX = normNoseX;
+        this.currentExchange.baseNormY = normNoseY;
+        this.currentExchange.movedAfterLastPunch = false;
+        this.currentExchange.postFramesCount = 0;
+      } else {
+        if (this.currentExchange) {
+          this.finalizeExchange(this.currentExchange, activeNowMs);
+        }
+        this.currentExchange = {
+          startActiveMs: activeNowMs,
+          endActiveMs: activeNowMs,
+          segmentId: this.trackingSegmentId,
+          punchCount: punchesThisFrame,
+          baseNormX: normNoseX,
+          baseNormY: normNoseY,
+          movedAfterLastPunch: false,
+          postFramesCount: 0,
+          gapInterrupted: false,
+          finalizedForStreak: false,
+        };
+      }
+    } else if (
+      this.currentExchange &&
+      !this.currentExchange.gapInterrupted &&
+      this.currentExchange.segmentId === this.trackingSegmentId
+    ) {
+      const sinceLastPunchMs = activeNowMs - this.currentExchange.endActiveMs;
+      this.currentExchange.postFramesCount += 1;
+
+      if (sinceLastPunchMs <= POST_COMBO_HEAD_WINDOW_MS) {
+        const disp = Math.hypot(
+          normNoseX - this.currentExchange.baseNormX,
+          normNoseY - this.currentExchange.baseNormY,
+        );
+        if (
+          disp >= POST_COMBO_HEAD_DISP_THRESHOLD ||
+          Math.abs(normNoseX) >= POST_COMBO_HEAD_EXCURSION_THRESHOLD
+        ) {
+          this.currentExchange.movedAfterLastPunch = true;
+        }
+      }
+
+      if (
+        sinceLastPunchMs > COMBO_GAP_MS &&
+        !this.currentExchange.finalizedForStreak
+      ) {
+        this.updateSingleShotStreak(this.currentExchange);
+      }
+
+      if (
+        this.consecutiveSingleShots >= SINGLE_SHOT_CUE_STREAK &&
+        sinceLastPunchMs > COMBO_GAP_MS &&
+        inactivityMs < this.lullThresholdMs
+      ) {
+        candidates.push(
+          this.createCue(
+            'lull',
+            'high',
+            'Chain your punches — follow that jab with a 1-2 or 1-2-3!',
+            timestampMs,
+            'single_shots',
+          ),
+        );
+      }
+
+      if (
+        sinceLastPunchMs >= POST_COMBO_HEAD_WINDOW_MS &&
+        sinceLastPunchMs <= POST_COMBO_CUE_WINDOW_MS &&
+        !this.currentExchange.movedAfterLastPunch &&
+        this.currentExchange.postFramesCount >= 2 &&
+        Math.abs(normNoseX) <= HEAD_CENTER_LINE_OFFSET
+      ) {
+        candidates.push(
+          this.createCue(
+            'head_movement',
+            'high',
+            'Slip or roll off the center line right after your combo!',
+            timestampMs,
+            'post_combo_head',
+          ),
+        );
+      }
+    }
+
     // 4. Rolling head movement variance (measured in active time)
-    const normNoseX = (nose.x - shoulderMidX) / shoulderWidth;
-    const normNoseY = (nose.y - shoulderMidY) / shoulderWidth;
     this.headSamples.push({
       activeOffsetMs: activeNowMs,
       normX: normNoseX,
@@ -521,6 +709,9 @@ export class BoxingAnalyzer {
         classifyHeadMovement(variance) === 'low' &&
         Math.abs(meanX) <= HEAD_CENTER_LINE_OFFSET
       ) {
+        if (this.firstStaticHeadOffsetMs === null) {
+          this.firstStaticHeadOffsetMs = activeNowMs;
+        }
         candidates.push(
           this.createCue(
             'head_movement',
@@ -568,6 +759,37 @@ export class BoxingAnalyzer {
     return candidates;
   }
 
+  private updateSingleShotStreak(exchange: PunchExchangeState): void {
+    if (exchange.finalizedForStreak) {
+      return;
+    }
+    exchange.finalizedForStreak = true;
+    if (exchange.punchCount === 1) {
+      this.consecutiveSingleShots += 1;
+    } else {
+      this.consecutiveSingleShots = 0;
+    }
+  }
+
+  private finalizeExchange(
+    exchange: PunchExchangeState,
+    activeNowMs: number,
+  ): void {
+    this.updateSingleShotStreak(exchange);
+    const elapsedSinceExchange = activeNowMs - exchange.endActiveMs;
+    if (
+      exchange.movedAfterLastPunch ||
+      (!exchange.gapInterrupted &&
+        elapsedSinceExchange >= POST_COMBO_HEAD_WINDOW_MS)
+    ) {
+      this.completedExchanges.push({
+        startActiveMs: exchange.startActiveMs,
+        endActiveMs: exchange.endActiveMs,
+        moved: exchange.movedAfterLastPunch,
+      });
+    }
+  }
+
   private updateArmPunch(
     side: PunchSide,
     arm: ArmTrackingState,
@@ -601,6 +823,7 @@ export class BoxingAnalyzer {
 
     const refractoryElapsed =
       arm.lastPunchActiveOffsetMs === null ||
+      arm.lastPunchSegmentId !== this.trackingSegmentId ||
       activeNowMs - arm.lastPunchActiveOffsetMs >= PUNCH_REFRACTORY_MS;
 
     if (
@@ -611,6 +834,7 @@ export class BoxingAnalyzer {
     ) {
       arm.phase = 'extended';
       arm.lastPunchActiveOffsetMs = activeNowMs;
+      arm.lastPunchSegmentId = this.trackingSegmentId;
       return {
         timestampMs,
         side,
@@ -634,11 +858,14 @@ export class BoxingAnalyzer {
   ): CoachingCue | null {
     const recentlyPunched =
       arm.lastPunchActiveOffsetMs !== null &&
+      arm.lastPunchSegmentId === this.trackingSegmentId &&
       activeNowMs - arm.lastPunchActiveOffsetMs <= PUNCH_GUARD_GRACE_MS;
 
     if (arm.phase === 'extended' || recentlyPunched) {
       arm.dropCandidateActiveStartMs = null;
+      arm.dropCandidateSegmentId = null;
       arm.dropActive = false;
+      arm.dropActiveWhilePunching = false;
       arm.activeDropEventIndex = null;
       arm.dropCountedInDisciplineMs = 0;
       return null;
@@ -652,7 +879,9 @@ export class BoxingAnalyzer {
 
     if (!isDropped) {
       arm.dropCandidateActiveStartMs = null;
+      arm.dropCandidateSegmentId = null;
       arm.dropActive = false;
+      arm.dropActiveWhilePunching = false;
       arm.activeDropEventIndex = null;
       arm.dropCountedInDisciplineMs = 0;
       return null;
@@ -660,6 +889,7 @@ export class BoxingAnalyzer {
 
     if (arm.dropCandidateActiveStartMs === null) {
       arm.dropCandidateActiveStartMs = activeNowMs;
+      arm.dropCandidateSegmentId = this.trackingSegmentId;
       arm.dropCountedInDisciplineMs = 0;
       return null;
     }
@@ -673,6 +903,15 @@ export class BoxingAnalyzer {
 
     if (!arm.dropActive) {
       arm.dropActive = true;
+      const oppositeArm = side === 'left' ? this.rightArm : this.leftArm;
+      const whilePunching =
+        oppositeArm.lastPunchActiveOffsetMs !== null &&
+        oppositeArm.lastPunchSegmentId === arm.dropCandidateSegmentId &&
+        Math.abs(
+          arm.dropCandidateActiveStartMs - oppositeArm.lastPunchActiveOffsetMs,
+        ) <= GUARD_DROP_PUNCHING_WINDOW_MS;
+      arm.dropActiveWhilePunching = whilePunching;
+
       const event: GuardDropEvent = {
         timestampMs,
         side,
@@ -680,6 +919,12 @@ export class BoxingAnalyzer {
         severity,
       };
       this.guardDropEvents.push(event);
+      this.guardDropRecords.push({
+        activeOffsetMs: arm.dropCandidateActiveStartMs,
+        side,
+        durationMs: dropDurationMs,
+        whilePunching,
+      });
       arm.activeDropEventIndex = this.guardDropEvents.length - 1;
       if (side === 'left') {
         this.leftGuardDropCount += 1;
@@ -702,6 +947,10 @@ export class BoxingAnalyzer {
         if (existing.severity === undefined || severity > existing.severity) {
           existing.severity = severity;
         }
+        const record = this.guardDropRecords[arm.activeDropEventIndex];
+        if (record) {
+          record.durationMs = dropDurationMs;
+        }
       }
       if (dtMs > 0) {
         this.droppedHandSlotMs += dtMs;
@@ -710,6 +959,17 @@ export class BoxingAnalyzer {
     }
 
     const handLabel = side === 'left' ? 'left' : 'right';
+    const oppositeLabel = side === 'left' ? 'right' : 'left';
+    if (arm.dropActiveWhilePunching) {
+      return this.createCue(
+        'guard',
+        'high',
+        `Keep your ${handLabel} hand up while throwing your ${oppositeLabel}!`,
+        timestampMs,
+        'guard_drop_punching',
+      );
+    }
+
     return this.createCue(
       'guard',
       'high',
@@ -772,6 +1032,9 @@ export class BoxingAnalyzer {
     let earlyHalfPpm = 0;
     let lateHalfPpm = 0;
     let paceDropOffPercent = 0;
+    let openingPacePpm = 0;
+    let midPacePpm = 0;
+    let finishPacePpm = 0;
 
     if (hasMeasurableElapsed) {
       const midpointMs = rawElapsedMs / 2;
@@ -795,7 +1058,159 @@ export class BoxingAnalyzer {
           );
         }
       }
+
+      const firstThirdMs = rawElapsedMs / 3;
+      const secondThirdMs = (2 * rawElapsedMs) / 3;
+      let openingCount = 0;
+      let midCount = 0;
+      let finishCount = 0;
+      for (const punchActiveOffset of this.punchActiveOffsetsMs) {
+        if (punchActiveOffset < firstThirdMs) {
+          openingCount += 1;
+        } else if (punchActiveOffset < secondThirdMs) {
+          midCount += 1;
+        } else {
+          finishCount += 1;
+        }
+      }
+      const thirdMinutes = rawElapsedMs / 180_000;
+      if (thirdMinutes > 0 && Number.isFinite(thirdMinutes)) {
+        openingPacePpm = roundMetric(openingCount / thirdMinutes, 1);
+        midPacePpm = roundMetric(midCount / thirdMinutes, 1);
+        finishPacePpm = roundMetric(finishCount / thirdMinutes, 1);
+      }
     }
+
+    // Combo detection (bursts >= 2 punches within 900ms active elapsed time in same segment)
+    const bursts: Array<{
+      startActiveMs: number;
+      left: number;
+      right: number;
+      count: number;
+    }> = [];
+    let currentBurst: {
+      startActiveMs: number;
+      lastActiveMs: number;
+      segmentId: number;
+      left: number;
+      right: number;
+      count: number;
+    } | null = null;
+
+    for (const rec of this.punchRecords) {
+      if (
+        currentBurst &&
+        rec.segmentId === currentBurst.segmentId &&
+        rec.activeOffsetMs - currentBurst.lastActiveMs <= COMBO_GAP_MS
+      ) {
+        currentBurst.lastActiveMs = rec.activeOffsetMs;
+        currentBurst.count += 1;
+        if (rec.side === 'left') {
+          currentBurst.left += 1;
+        } else {
+          currentBurst.right += 1;
+        }
+      } else {
+        if (currentBurst) {
+          bursts.push({
+            startActiveMs: currentBurst.startActiveMs,
+            left: currentBurst.left,
+            right: currentBurst.right,
+            count: currentBurst.count,
+          });
+        }
+        currentBurst = {
+          startActiveMs: rec.activeOffsetMs,
+          lastActiveMs: rec.activeOffsetMs,
+          segmentId: rec.segmentId,
+          left: rec.side === 'left' ? 1 : 0,
+          right: rec.side === 'right' ? 1 : 0,
+          count: 1,
+        };
+      }
+    }
+    if (currentBurst) {
+      bursts.push({
+        startActiveMs: currentBurst.startActiveMs,
+        left: currentBurst.left,
+        right: currentBurst.right,
+        count: currentBurst.count,
+      });
+    }
+
+    let comboCount = 0;
+    let longestCombo = 0;
+    let singleShotCount = 0;
+    let comboPunchTotal = 0;
+    for (const burst of bursts) {
+      longestCombo = Math.max(longestCombo, burst.count);
+      if (burst.count >= 2) {
+        comboCount += 1;
+        comboPunchTotal += burst.count;
+      } else {
+        singleShotCount += 1;
+      }
+    }
+
+    const singleShotRatio =
+      totalPunches > 0 ? roundMetric(singleShotCount / totalPunches, 3) : 0;
+    const avgComboLength =
+      comboCount > 0 ? roundMetric(comboPunchTotal / comboCount, 1) : 0;
+
+    // Guard drop context
+    let guardDropsWhilePunching = 0;
+    let guardDropsIdle = 0;
+    let lateRoundGuardDrops = 0;
+    const lateRoundThresholdMs = rawElapsedMs * LATE_ROUND_START_FRACTION;
+    for (const rec of this.guardDropRecords) {
+      if (rec.whilePunching) {
+        guardDropsWhilePunching += 1;
+      } else {
+        guardDropsIdle += 1;
+      }
+      if (hasMeasurableElapsed && rec.activeOffsetMs >= lateRoundThresholdMs) {
+        lateRoundGuardDrops += 1;
+      }
+    }
+
+    const dominantGuardDropSide: DominantGuardDropSide =
+      this.leftGuardDropCount === 0 && this.rightGuardDropCount === 0
+        ? 'none'
+        : this.leftGuardDropCount > this.rightGuardDropCount
+          ? 'left'
+          : this.rightGuardDropCount > this.leftGuardDropCount
+            ? 'right'
+            : 'both';
+
+    // Post-combo head movement %
+    const effectiveElapsedMs = Math.max(this.activeElapsedMs, rawElapsedMs);
+    const evaluatedExchanges: CompletedExchange[] = [...this.completedExchanges];
+    if (this.currentExchange) {
+      const sinceExchangeMs =
+        effectiveElapsedMs - this.currentExchange.endActiveMs;
+      if (
+        this.currentExchange.movedAfterLastPunch ||
+        (!this.currentExchange.gapInterrupted &&
+          sinceExchangeMs >= POST_COMBO_HEAD_WINDOW_MS)
+      ) {
+        evaluatedExchanges.push({
+          startActiveMs: this.currentExchange.startActiveMs,
+          endActiveMs: this.currentExchange.endActiveMs,
+          moved: this.currentExchange.movedAfterLastPunch,
+        });
+      }
+    }
+
+    let movedExchanges = 0;
+    for (const ex of evaluatedExchanges) {
+      if (ex.moved) {
+        movedExchanges += 1;
+      }
+    }
+    const postComboHeadMovementPercent =
+      evaluatedExchanges.length > 0
+        ? roundMetric((movedExchanges / evaluatedExchanges.length) * 100, 1)
+        : 0;
 
     const headMovementVariance =
       this.headVarianceObservations > 0
@@ -804,6 +1219,23 @@ export class BoxingAnalyzer {
             5,
           )
         : roundMetric(this.latestHeadVariance, 5);
+    const headMovementRating = classifyHeadMovement(headMovementVariance);
+
+    const keyMoments = this.buildKeyMoments({
+      rawElapsedMs,
+      hasMeasurableElapsed,
+      totalPunches,
+      bursts,
+      guardDropsWhilePunching,
+      lateRoundGuardDrops,
+      lateRoundThresholdMs,
+      openingPacePpm,
+      midPacePpm,
+      finishPacePpm,
+      evaluatedExchanges,
+      postComboHeadMovementPercent,
+      headMovementRating,
+    });
 
     return {
       roundDurationSeconds: this.roundDurationSeconds,
@@ -824,8 +1256,169 @@ export class BoxingAnalyzer {
       lullCount: this.lullCount,
       longestLullSeconds: roundMetric(this.longestLullSeconds, 1),
       headMovementVariance,
-      headMovementRating: classifyHeadMovement(headMovementVariance),
+      headMovementRating,
       cuesDelivered: this.cuesDelivered.map((cue) => ({ ...cue })),
+      comboCount,
+      longestCombo,
+      singleShotRatio,
+      avgComboLength,
+      guardDropsWhilePunching,
+      guardDropsIdle,
+      dominantGuardDropSide,
+      lateRoundGuardDrops,
+      openingPacePpm,
+      midPacePpm,
+      finishPacePpm,
+      postComboHeadMovementPercent,
+      keyMoments,
     };
+  }
+
+  private buildKeyMoments(input: {
+    rawElapsedMs: number;
+    hasMeasurableElapsed: boolean;
+    totalPunches: number;
+    bursts: Array<{
+      startActiveMs: number;
+      left: number;
+      right: number;
+      count: number;
+    }>;
+    guardDropsWhilePunching: number;
+    lateRoundGuardDrops: number;
+    lateRoundThresholdMs: number;
+    openingPacePpm: number;
+    midPacePpm: number;
+    finishPacePpm: number;
+    evaluatedExchanges: CompletedExchange[];
+    postComboHeadMovementPercent: number;
+    headMovementRating: HeadMovementRating;
+  }): RoundKeyMoment[] {
+    const primary: RoundKeyMoment[] = [];
+    const secondary: RoundKeyMoment[] = [];
+
+    // 1. Flurries (>= 3 punches)
+    const flurries = input.bursts
+      .filter((b) => b.count >= 3)
+      .sort(
+        (a, b) => b.count - a.count || a.startActiveMs - b.startActiveMs,
+      );
+    for (let i = 0; i < Math.min(2, flurries.length); i += 1) {
+      const f = flurries[i];
+      const moment: RoundKeyMoment = {
+        timestampSec: roundMetric(f.startActiveMs / 1000, 1),
+        type: 'flurry',
+        detail: `${f.count}-punch flurry (${f.left}L/${f.right}R)`,
+      };
+      if (i === 0) {
+        primary.push(moment);
+      } else {
+        secondary.push(moment);
+      }
+    }
+
+    // 2. Lulls
+    const sortedLulls = [...this.lullRecords].sort(
+      (a, b) => b.durationMs - a.durationMs || a.startActiveMs - b.startActiveMs,
+    );
+    for (let i = 0; i < Math.min(2, sortedLulls.length); i += 1) {
+      const l = sortedLulls[i];
+      const moment: RoundKeyMoment = {
+        timestampSec: roundMetric(l.startActiveMs / 1000, 1),
+        type: 'lull',
+        detail: `${roundMetric(l.durationMs / 1000, 1)}s inactivity lull with no punches thrown`,
+      };
+      if (i === 0) {
+        primary.push(moment);
+      } else {
+        secondary.push(moment);
+      }
+    }
+
+    // 3. Guard habits
+    if (input.guardDropsWhilePunching > 0) {
+      const firstPunchDrop = this.guardDropRecords.find((d) => d.whilePunching);
+      if (firstPunchDrop) {
+        const droppedHand = firstPunchDrop.side === 'left' ? 'Left' : 'Right';
+        const throwingHand = firstPunchDrop.side === 'left' ? 'right' : 'left';
+        primary.push({
+          timestampSec: roundMetric(firstPunchDrop.activeOffsetMs / 1000, 1),
+          type: 'guard_habit',
+          detail: `${droppedHand} hand dropped while throwing ${throwingHand} (${input.guardDropsWhilePunching}x)`,
+        });
+      }
+    } else if (this.guardDropRecords.length > 0) {
+      const longestDrop = [...this.guardDropRecords].sort(
+        (a, b) =>
+          b.durationMs - a.durationMs || a.activeOffsetMs - b.activeOffsetMs,
+      )[0];
+      const handLabel = longestDrop.side === 'left' ? 'Left' : 'Right';
+      primary.push({
+        timestampSec: roundMetric(longestDrop.activeOffsetMs / 1000, 1),
+        type: 'guard_habit',
+        detail: `${handLabel} guard drifted low for ${roundMetric(longestDrop.durationMs / 1000, 1)}s`,
+      });
+    }
+
+    if (input.hasMeasurableElapsed && input.lateRoundGuardDrops > 0) {
+      const firstLate = this.guardDropRecords.find(
+        (d) => d.activeOffsetMs >= input.lateRoundThresholdMs,
+      );
+      if (firstLate) {
+        const moment: RoundKeyMoment = {
+          timestampSec: roundMetric(firstLate.activeOffsetMs / 1000, 1),
+          type: 'guard_habit',
+          detail: `Late-round ${firstLate.side} guard fade (${input.lateRoundGuardDrops} ${input.lateRoundGuardDrops === 1 ? 'drop' : 'drops'} in final 30%)`,
+        };
+        if (input.guardDropsWhilePunching > 0 || this.guardDropRecords.length > 1) {
+          secondary.push(moment);
+        }
+      }
+    }
+
+    // 4. Strong finish
+    if (
+      input.hasMeasurableElapsed &&
+      input.rawElapsedMs >= 9000 &&
+      input.totalPunches >= 4 &&
+      input.finishPacePpm >= 20 &&
+      (input.finishPacePpm >= input.openingPacePpm * 1.15 ||
+        input.finishPacePpm >= input.midPacePpm * 1.25)
+    ) {
+      primary.push({
+        timestampSec: roundMetric((input.rawElapsedMs * 2) / 3 / 1000, 1),
+        type: 'strong_finish',
+        detail: `Strong final third at ${input.finishPacePpm} PPM (vs ${input.openingPacePpm} PPM opening)`,
+      });
+    }
+
+    // 5. Static head
+    const staticExchanges = input.evaluatedExchanges.filter((ex) => !ex.moved);
+    if (
+      input.evaluatedExchanges.length >= 2 &&
+      input.postComboHeadMovementPercent < 40 &&
+      staticExchanges.length > 0
+    ) {
+      primary.push({
+        timestampSec: roundMetric(staticExchanges[0].endActiveMs / 1000, 1),
+        type: 'static_head',
+        detail: `Head stayed on center line after ${staticExchanges.length} of ${input.evaluatedExchanges.length} exchanges`,
+      });
+    } else if (
+      input.headMovementRating === 'low' &&
+      this.firstStaticHeadOffsetMs !== null &&
+      input.hasMeasurableElapsed &&
+      input.rawElapsedMs >= 3000
+    ) {
+      primary.push({
+        timestampSec: roundMetric(this.firstStaticHeadOffsetMs / 1000, 1),
+        type: 'static_head',
+        detail: 'Head stayed static on the center line',
+      });
+    }
+
+    const selected = [...primary, ...secondary].slice(0, MAX_KEY_MOMENTS);
+    selected.sort((a, b) => a.timestampSec - b.timestampSec);
+    return selected;
   }
 }
