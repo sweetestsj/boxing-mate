@@ -808,34 +808,6 @@ body,
   font-weight: 900;
 }
 
-.spoken-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  padding: 0.75rem;
-  border-radius: 0.75rem;
-  background-color: var(--bg-root);
-  border: 1px solid var(--border-subtle);
-}
-
-.spoken-text {
-  margin: 0;
-  font-size: 0.9rem;
-  line-height: 1.48;
-  color: var(--text-primary);
-}
-
-.spoken-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.65rem;
-}
-
-.muted-hint {
-  font-size: 0.76rem;
-  color: var(--text-muted);
-}
-
 .scorecard-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

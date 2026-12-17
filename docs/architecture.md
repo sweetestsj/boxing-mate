@@ -31,17 +31,17 @@ Camera / Demo / Replay
 
 ```text
 Round Ended (timer 0:00 or early End Round)
+   ├─▶ VoiceAdapter.stop() (silence any in-flight mid-round cue)
    └─▶ RoundTelemetry + VoicePersonaId
           └─▶ SummaryAdapter (src/core/summary.ts)
                  ├─▶ DeterministicSummaryAdapter (default, offline)
                  └─▶ HttpLlmSummaryAdapter (pluggable LLM API w/ deterministic fallback)
-                        └─▶ CornermanSummary (spokenText + RoundScorecard)
-                               ├─▶ VoiceAdapter.speak(spokenText)
-                               └─▶ SummaryModal (src/components/SummaryModal.tsx)
+                        └─▶ CornermanSummary (concise headline + 1-2 strengths/fixes + RoundScorecard)
+                               └─▶ SummaryModal (src/components/SummaryModal.tsx, silent text-only)
 ```
 
-- Executes once when a round transitions to `'ended'`.
-- Consumes accumulated `RoundTelemetry` and returns a `CornermanSummary` containing a 15–25 second (~40–65 word) cornerman script (`spokenText`), strengths, focus improvements, and a structured `RoundScorecard`.
+- Executes once when a round transitions to `'ended'`, immediately silencing any in-flight mid-round cue without auto-speaking the summary (saving TTS capacity for live mid-round coaching).
+- Consumes accumulated `RoundTelemetry` and returns a concise, glanceable `CornermanSummary`: crisp 1-line `headline` (`<= 10` words), 1–2 short `strengths` (`<= 14` words each), 1–2 specific `improvements` (`<= 16` words each), a `<= 30`-word `spokenText` schema field, and a structured `RoundScorecard`.
 - `App.tsx` defaults `summaryAdapter` to `HttpLlmSummaryAdapter({ endpoint: '/api/summary' })` (keeping `summaryAdapter` injectable for tests). `HttpLlmSummaryAdapter` validates remote LLM payloads strictly, keeps telemetry metrics authoritative on the scorecard, and falls back seamlessly to `DeterministicSummaryAdapter` when offline, unconfigured, timed out, or malformed.
 
 ## Module Boundaries (`core` / `runtime` / `components` / `server`)
@@ -91,7 +91,7 @@ Round Ended (timer 0:00 or early End Round)
 - `NoopVoiceAdapter` and `HttpTtsVoiceAdapter` (sanitized endpoint, injectable `fetch`, `AbortController` timeout + `stop()` cancellation).
 
 ### `src/core/summary.ts`
-- `DeterministicSummaryAdapter`: produces a crisp ~45–70 word (15–25s) anti-cliché, fight-specific cornerman breakdown tailored per persona using guard-drop context (naming exact counter risks), combo vs. single-shot rhythm, 3-phase pace shifts, post-combo head exit %, footwork & stance drills (when `footworkRating !== 'untracked'`, never inventing footwork critique when feet were out of frame), and 1–2 concrete drillable next-round focuses alongside the structured `RoundScorecard` (defaulting legacy payloads gracefully to `'untracked'` / `100%` / `'unknown'`).
+- `DeterministicSummaryAdapter`: produces ultra-concise, scannable, anti-cliché cornerman feedback (`headline <= 10` words, 1–2 `strengths <= 14` words each, 1–2 drillable `improvements <= 16` words each, and `<= 30`-word persona-flavored `spokenText` for schema backwards compatibility) using guard-drop context (naming exact counter risks), combo vs. single-shot rhythm, 3-phase pace shifts, post-combo head exit %, and footwork & stance drills (when `footworkRating !== 'untracked'`, never inventing footwork critique when feet were out of frame) alongside the structured `RoundScorecard` (defaulting legacy payloads gracefully to `'untracked'` / `100%` / `'unknown'`).
 - `HttpLlmSummaryAdapter`: posts telemetry and persona to an LLM endpoint via injectable `fetch`, strictly validates the JSON response, keeps scorecard metrics authoritative, and falls back to `DeterministicSummaryAdapter` on misconfiguration, network error, HTTP error, timeout, or invalid payload.
 
 ### `src/core/settings.ts`
@@ -114,7 +114,7 @@ Round Ended (timer 0:00 or early End Round)
 - **Palette & Typography**: Matte obsidian (`#0b0d10`), elevated charcoal (`#12161c`), chalk white (`#f4f6f8`), boxing crimson (`#e11d48`), amber (`#f59e0b`), emerald (`#10b981`), with `tabular-nums` on round clock and telemetry metrics.
 - **Customizable Round Time & Plain-English Voice Settings (`src/App.tsx`)**: Quick `1:00` / `2:00` / `3:00` presets plus hand-wrap-friendly **Min (0–10)** and **Sec (00–55)** selectors clamped to `0:10`–`10:00` (`10..600`s); **Voice Quality Status Card** explaining active HD/Local/Custom/Basic voice engines and LLM summary mode in plain English; prominent **Voice Coach** (all 7 personas + style description + **Test Voice**); and a collapsible `<details>` **Advanced Audio** section containing `Voice Engine Override` and `Custom TTS Endpoint`.
 - **`CameraStage` (`src/components/CameraStage.tsx`)**: Camera / Demo / Replay source mode switcher, mirrored video + canvas overlay, 3s `HANDS UP` countdown overlay, live HUD (including idempotent **Footwork** pill: `BASE OK` / `FEET CROSSED` / `MOVE FEET` / `FEET OUT OF FRAME`), coaching cue banner, and fallback Demo Mode button on camera/model error.
-- **`SummaryModal` (`src/components/SummaryModal.tsx`)**: Accessible dialog auto-speaking the cornerman breakdown with Replay/Stop Audio toggle, scorecard grid (formatting elapsed & planned duration as `M:SS` and displaying **Footwork** rating + stance balance % + stance or `"Feet out of frame"`), strengths & next-round focuses, optional video download, and large 56px `Next Round` / `Done` actions.
+- **`SummaryModal` (`src/components/SummaryModal.tsx`)**: Silent, text-only accessible dialog designed for a 3-second glance between rounds—displays a crisp 1-line headline + grade badge, compact scorecard strip (`Worked`, `Punches (L / R)`, `Guard`, `Pace & Head`, and **Footwork** rating + stance balance % + stance or `"Feet out of frame"`), 1–2 short strength bullets & 1–2 specific next-round fixes, optional video download, and large 56px `Next Round` / `Done` actions.
 
 ## PWA Configuration
 
@@ -130,7 +130,7 @@ Round Ended (timer 0:00 or early End Round)
 ### Zero-Dependency Node HTTP Server (`server/`)
 - Compiled cleanly alongside shared `src/core/` via `tsconfig.server.json` (`ES2022` / `NodeNext` strict ESM) into `dist-server/`.
 - **`server/config.ts`**: Minimal, dependency-free `.env` parser (strips optional UTF-8 BOM, ignores comments/blank lines, strips surrounding quotes, skips prototype-unsafe keys, never overwrites existing `process.env`) and typed `ServerConfig` (`host`, `port` validated in `1..65535` falling back to `5852`/`5853`, `distDir`, LLM provider config, and TTS provider config for `auto` (`local` -> `elevenlabs` -> `openai` -> `none`), ElevenLabs voice IDs, OpenAI TTS voices, strictly validated `LOCAL_TTS_URL`, and `ttsTimeoutMs`).
-- **`server/llmSummary.ts`**: Calls **Gemini Flash** (`POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` with key in `x-goog-api-key` header — never in query string) or **OpenAI** (`POST https://api.openai.com/v1/chat/completions` with `Authorization: Bearer ...`) using an injectable `fetch` and `AbortController` bounded timeout. Sends enriched telemetry (`rhythmAndCombos`, `paceCurve`, `defenseAndHeadMovement`, `footworkAndStance`, `keyMoments`) alongside anti-cliché coaching rules requiring concrete round stats, boxing counter risks, and 1 drillable focus without inventing footwork critique when `footworkRating === 'untracked'`. Strictly validates JSON responses (rejects ASCII control characters `[\u0000-\u001F\u007F]`, enforces length bounds), preserves the authoritative scorecard from `DeterministicSummaryAdapter`, and falls back seamlessly to `DeterministicSummaryAdapter` whenever unconfigured, timed out, non-2xx, or malformed.
+- **`server/llmSummary.ts`**: Calls **Gemini Flash** (`POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` with key in `x-goog-api-key` header — never in query string) or **OpenAI** (`POST https://api.openai.com/v1/chat/completions` with `Authorization: Bearer ...`) using an injectable `fetch` and `AbortController` bounded timeout. Sends enriched telemetry (`rhythmAndCombos`, `paceCurve`, `defenseAndHeadMovement`, `footworkAndStance`, `keyMoments`) alongside anti-cliché coaching rules requiring ultra-concise, scannable feedback (`headline <= 8 words`, 1–2 `strengths <= 12 words` each, 1–2 `improvements <= 14 words` each, `spokenText <= 28 words`), exact counter risks, and concrete numbers without inventing footwork critique when `footworkRating === 'untracked'`. Strictly validates JSON responses (rejects ASCII control characters `[\u0000-\u001F\u007F]`, enforces length bounds and 2-bullet caps), preserves the authoritative scorecard from `DeterministicSummaryAdapter`, and falls back seamlessly to `DeterministicSummaryAdapter` whenever unconfigured, timed out, non-2xx, or malformed.
 - **`server/tts.ts`**: `synthesizeServerSpeech` routes TTS synthesis to **ElevenLabs** (`/v1/text-to-speech/<voiceId>` with `xi-api-key`, curated per-persona voice IDs, and persona `voice_settings`), **OpenAI TTS** (`/v1/audio/speech` with `gpt-4o-mini-tts` persona `instructions` + expressive default voices `ash`/`coral`/`onyx`/`sage`/`fable`/`ballad`/`alloy`), or **Local Mac mini TTS** (`LOCAL_TTS_URL`, e.g., optional Docker Compose `kokoro` profile). Includes bounded `TtsAudioCache` (`MAX_CACHE_ENTRIES = 128`, `MAX_CACHE_BYTES = 16 * 1024 * 1024`) for short cues (`<= 160` chars, bypassing long summaries), `AbortController` bounded timeouts, `MAX_TTS_AUDIO_BYTES = 5 * 1024 * 1024`, voice-ID path-traversal validation, and strict `validateAudioContentType` media-type token checks.
 - **`server/app.ts` & `server/index.ts`**: Exports `createBoxingMateServer(options)` returning an `http.Server`:
   - Rejects non-origin and protocol-relative `//` request targets (`400`) before URL parsing.

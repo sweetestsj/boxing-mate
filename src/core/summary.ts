@@ -550,26 +550,26 @@ function resolvePunchingDropAttribution(a: NormalizedAnalytics): {
   return { side: 'ambiguous', count };
 }
 
+function capitalizeFirst(value: string): string {
+  return value === '' ? '' : value.charAt(0).toUpperCase() + value.slice(1);
+}
+
 function buildStrengths(a: NormalizedAnalytics): string[] {
   const strengths: string[] = [];
 
   if (a.guardDiscipline >= 85 && a.guardDrops === 0) {
     strengths.push(
-      `Locked-in ${Math.round(a.guardDiscipline)}% guard discipline with zero chin-line drops.`,
+      `Locked ${Math.round(a.guardDiscipline)}% guard with zero chin-line drops.`,
     );
   } else if (a.guardDiscipline >= 85) {
     strengths.push(
-      `Held ${Math.round(a.guardDiscipline)}% guard discipline across ${a.worked} (${a.guardDrops} brief ${a.guardDrops === 1 ? 'dip' : 'dips'}).`,
+      `Held ${Math.round(a.guardDiscipline)}% guard over ${a.worked} (${a.guardDrops} brief ${a.guardDrops === 1 ? 'dip' : 'dips'}).`,
     );
   }
 
   if (a.comboCount >= 2) {
     strengths.push(
-      `Fired ${a.comboCount} combinations peaking at a ${a.longestCombo}-punch flurry (avg ${a.avgComboLength} punches at ${Math.round(a.ppm)} PPM).`,
-    );
-  } else if (a.totalPunches > 0 && a.ppm >= 40) {
-    strengths.push(
-      `High work rate averaging ${Math.round(a.ppm)} PPM (${a.leftPunches}L / ${a.rightPunches}R over ${a.worked}).`,
+      `Landed ${a.comboCount} combos peaking at ${a.longestCombo} punches (${Math.round(a.ppm)} PPM).`,
     );
   }
 
@@ -584,13 +584,19 @@ function buildStrengths(a: NormalizedAnalytics): string[] {
       a.detectedStance !== 'unknown' ? `${a.detectedStance} ` : '';
     if (a.crossedFeetCount === 0) {
       strengths.push(
-        `${a.footworkRating === 'sharp' ? 'Sharp' : 'Active'} ${stancePrefix}footwork holding ${Math.round(a.stanceBalancePercent)}% stance balance with zero foot-crossing.`,
+        `${a.footworkRating === 'sharp' ? 'Sharp' : 'Active'} ${stancePrefix}footwork: ${Math.round(a.stanceBalancePercent)}% balance, zero crossed feet.`,
       );
     } else {
       strengths.push(
-        `Sharp ${stancePrefix}footwork and ring mobility holding ${Math.round(a.stanceBalancePercent)}% stance balance.`,
+        `Sharp ${stancePrefix}footwork holding ${Math.round(a.stanceBalancePercent)}% stance balance.`,
       );
     }
+  }
+
+  if (a.comboCount < 2 && a.totalPunches > 0 && a.ppm >= 40) {
+    strengths.push(
+      `High ${Math.round(a.ppm)} PPM pace (${a.leftPunches}L/${a.rightPunches}R over ${a.worked}).`,
+    );
   }
 
   if (
@@ -599,33 +605,33 @@ function buildStrengths(a: NormalizedAnalytics): string[] {
     a.finishPacePpm >= 20
   ) {
     strengths.push(
-      `Closed strong at ${Math.round(a.finishPacePpm)} PPM in the final third (up from ${Math.round(a.openingPacePpm)} PPM opening).`,
+      `Closed strong at ${Math.round(a.finishPacePpm)} PPM (up from ${Math.round(a.openingPacePpm)} PPM).`,
     );
   } else if (a.totalPunches >= 10 && a.paceDrop <= 15) {
     strengths.push(
-      `Consistent three-phase output (${Math.round(a.openingPacePpm)}/${Math.round(a.midPacePpm)}/${Math.round(a.finishPacePpm)} PPM) with only ${Math.round(a.paceDrop)}% drop-off.`,
+      `Steady pace (${Math.round(a.openingPacePpm)}/${Math.round(a.midPacePpm)}/${Math.round(a.finishPacePpm)} PPM, ${Math.round(a.paceDrop)}% drop).`,
     );
   }
 
   if (a.totalPunches >= 4 && a.postComboHeadMovementPercent >= 60) {
     strengths.push(
-      `Cleared the center line after ${Math.round(a.postComboHeadMovementPercent)}% of punch exchanges.`,
+      `Slipped off center after ${Math.round(a.postComboHeadMovementPercent)}% of exchanges.`,
     );
   } else if (a.headMovementRating !== 'low') {
     strengths.push(
-      `${a.headMovementRating === 'high' ? 'Active' : 'Consistent'} head movement off the center line.`,
+      `${a.headMovementRating === 'high' ? 'Active' : 'Consistent'} head movement off center line.`,
     );
   }
 
   if (strengths.length === 0) {
     strengths.push(
       a.totalPunches > 0
-        ? `Worked ${a.worked} throwing ${pluralizePunches(a.totalPunches)} (${a.leftPunches}L / ${a.rightPunches}R at ${Math.round(a.ppm)} PPM).`
-        : `Completed ${a.worked} of ring positioning with ${Math.round(a.guardDiscipline)}% guard height.`,
+        ? `Threw ${pluralizePunches(a.totalPunches)} (${a.leftPunches}L/${a.rightPunches}R, ${Math.round(a.ppm)} PPM) in ${a.worked}.`
+        : `Worked ${a.worked} holding ${Math.round(a.guardDiscipline)}% guard discipline.`,
     );
   }
 
-  return strengths.slice(0, 3);
+  return strengths.slice(0, 2);
 }
 
 function buildImprovements(a: NormalizedAnalytics): string[] {
@@ -635,15 +641,15 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
   if (a.guardDropsWhilePunching > 0) {
     if (punchingDrop.side === 'right') {
       focuses.push(
-        `Your right hand dropped ${pluralize(punchingDrop.count, 'time')} while throwing your jab—a counter hook will catch you there; glue your right glove to your cheekbone on every jab.`,
+        `Right hand dropped ${pluralize(punchingDrop.count, 'time')} on jabs; glue it to cheek against counter hooks.`,
       );
     } else if (punchingDrop.side === 'left') {
       focuses.push(
-        `Your left hand dropped ${pluralize(punchingDrop.count, 'time')} while throwing your cross—a counter right hook will find your chin; pull your lead hand to your cheek on every cross.`,
+        `Left hand dropped ${pluralize(punchingDrop.count, 'time')} on crosses; glue it to cheek against counter rights.`,
       );
     } else {
       focuses.push(
-        `Your non-punching hand dropped ${pluralize(punchingDrop.count, 'time')} mid-punch—a check hook catches that opening; anchor your idle glove to your cheekbone.`,
+        `Idle hand dropped ${pluralize(punchingDrop.count, 'time')} mid-punch; anchor it high against counter hooks.`,
       );
     }
   } else if (
@@ -651,11 +657,11 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
     (a.lateRoundGuardDrops > 0 && a.lateRoundGuardDrops >= a.guardDrops / 2)
   ) {
     focuses.push(
-      `Your ${formatGuardSideLabel(a.dominantGuardDropSide)} guard slipped ${pluralize(a.lateRoundGuardDrops, 'time')} in the final third when fatigue hit—drill 30-second high-guard intervals at round end.`,
+      `${capitalizeFirst(formatGuardSideLabel(a.dominantGuardDropSide))} guard slipped ${pluralize(a.lateRoundGuardDrops, 'time')} in final third; drill 30s high-guard intervals.`,
     );
   } else if (a.guardDrops > 0 || a.guardDiscipline < 85) {
     focuses.push(
-      `Your ${formatGuardSideLabel(a.dominantGuardDropSide)} hand drifted low ${pluralize(a.guardDrops, 'time')} (${Math.round(a.guardDiscipline)}% guard)—leaving your chin open to counters; snap every punch back to cheek height.`,
+      `${capitalizeFirst(formatGuardSideLabel(a.dominantGuardDropSide))} hand drifted (${pluralize(a.guardDrops, 'time')}, ${Math.round(a.guardDiscipline)}%); snap punches to cheek height.`,
     );
   }
 
@@ -667,11 +673,11 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
     if (a.singleShotRatio >= 0.65) {
       const pct = Math.round(a.singleShotRatio * 100);
       focuses.push(
-        `${pct}% of your ${a.totalPunches} punches were single shots—chain your jab into a 1-2-3 instead of resetting after one punch.`,
+        `${pct}% single shots; chain your jab into a 1-2-3 instead of resetting.`,
       );
     } else if (a.comboCount === 0) {
       focuses.push(
-        `Zero multi-punch combinations recorded across ${pluralizePunches(a.totalPunches)}—chain your jab into a 1-2 or 1-2-3 instead of resetting after one shot.`,
+        `Zero combos across ${pluralizePunches(a.totalPunches)}; chain jabs into 1-2 or 1-2-3 bursts.`,
       );
     }
   }
@@ -679,11 +685,11 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
   if (a.footworkRating !== 'untracked') {
     if (a.crossedFeetCount > 0 || a.stanceBalancePercent < 85) {
       focuses.push(
-        `You crossed or narrowed your base ${pluralize(Math.max(1, a.crossedFeetCount), 'time')} (${Math.round(a.stanceBalancePercent)}% stance balance)—step lead foot first, never bring your ankles together.`,
+        `Crossed/narrowed base ${pluralize(Math.max(1, a.crossedFeetCount), 'time')} (${Math.round(a.stanceBalancePercent)}% balance); step lead foot first.`,
       );
     } else if (a.footworkRating === 'flat' || a.flatFootedCount > 0) {
       focuses.push(
-        `Your feet got flat-footed${a.flatFootedCount > 0 ? ` (${pluralize(a.flatFootedCount, 'stretch')})` : ''}—stay on the balls of your feet and pivot off your lead foot after combos.`,
+        `Flat-footed stretch; stay on the balls of your feet and pivot after combos.`,
       );
     }
   }
@@ -695,11 +701,11 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
     a.finishPacePpm >= a.midPacePpm * 1.15
   ) {
     focuses.push(
-      `Mid-round fade down to ${Math.round(a.midPacePpm)} PPM (from ${Math.round(a.openingPacePpm)} opening)—throw double jabs through the middle third to bridge your tempo.`,
+      `Mid-round fade (${Math.round(a.midPacePpm)} vs ${Math.round(a.openingPacePpm)} PPM); pump double jabs in the middle third.`,
     );
   } else if (a.paceDrop >= 25) {
     focuses.push(
-      `Output dropped ${Math.round(a.paceDrop)}% (${Math.round(a.earlyHalfPpm)} to ${Math.round(a.lateHalfPpm)} PPM)—pace your opening burst so you finish the final third above ${Math.round(a.earlyHalfPpm)} PPM.`,
+      `Pace dropped ${Math.round(a.paceDrop)}% (${Math.round(a.earlyHalfPpm)} to ${Math.round(a.lateHalfPpm)} PPM); pace opening bursts for strong finishes.`,
     );
   } else if (
     a.totalPunches >= 4 &&
@@ -708,33 +714,33 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
     a.openingPacePpm < 20
   ) {
     focuses.push(
-      `Cold ${Math.round(a.openingPacePpm)} PPM start before surging to ${Math.round(a.finishPacePpm)} PPM—establish range with a sharp 1-2 inside the first 10 seconds.`,
+      `Slow ${Math.round(a.openingPacePpm)} PPM start; snap a sharp 1-2 in the first 10 seconds.`,
     );
   }
 
   if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
     focuses.push(
-      `Your head froze on the center line after ${Math.round(100 - a.postComboHeadMovementPercent)}% of exchanges—exit every 2-3 punch combo with an immediate slip or roll.`,
+      `Head froze on center line (${Math.round(100 - a.postComboHeadMovementPercent)}%); slip or roll right after combos.`,
     );
   } else if (a.headMovementRating === 'low') {
     focuses.push(
-      'Your head stayed static on the center line—slip off the line or roll under after every combination.',
+      'Static head on center line; slip or roll immediately after every combo.',
     );
   }
 
   if (a.lulls > 0 || a.totalPunches === 0) {
-    const lullNote =
+    const lullText =
       a.lulls > 0
-        ? `your ${Math.round(a.longestLull)}s inactivity lull`
-        : 'the zero-punch start';
+        ? `Cut ${Math.round(a.longestLull)}s lull`
+        : 'Break zero-punch start';
     focuses.push(
-      `Eliminate ${lullNote} by feinting and popping a probing jab every 2–3 seconds.`,
+      `${lullText}; feint and pop a probing jab every 2-3 seconds.`,
     );
   }
 
   if (focuses.length === 0) {
     focuses.push(
-      'Chain 3-4 punch combinations off your double jab and pivot out 45 degrees on every exit.',
+      'Chain 3-4 punch combos off a double jab and pivot 45 degrees out.',
     );
   }
 
@@ -743,33 +749,33 @@ function buildImprovements(a: NormalizedAnalytics): string[] {
 
 function buildHeadline(a: NormalizedAnalytics, grade: string): string {
   if (a.totalPunches === 0) {
-    return `Zero Output (${grade}) — Establish Your Jab`;
+    return `Zero Output (${grade}): Snap Your Jab`;
   }
   if (a.guardDropsWhilePunching >= 2) {
-    return `Guard Leak on Entries (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.guardDiscipline)}% Guard)`;
+    return `Guard Leak (${grade}): ${Math.round(a.guardDiscipline)}% Guard`;
   }
   if (a.lateRoundGuardDrops >= 2) {
-    return `Late-Round Guard Fade (${grade}) — ${pluralizePunches(a.totalPunches)}`;
+    return `Late Guard Fade (${grade}): ${pluralizePunches(a.totalPunches)}`;
   }
   if (a.footworkRating !== 'untracked' && a.crossedFeetCount >= 2) {
-    return `Footwork Base Drift (${grade}) — ${Math.round(a.stanceBalancePercent)}% Balance`;
+    return `Footwork Drift (${grade}): ${Math.round(a.stanceBalancePercent)}% Balance`;
   }
   if (a.hasComboData && a.comboCount >= 4 && a.longestCombo >= 3) {
-    return `${a.longestCombo}-Punch Flurries (${grade}) — ${pluralizePunches(a.totalPunches)} at ${Math.round(a.ppm)} PPM`;
+    return `${a.longestCombo}-Punch Flurries (${grade}): ${Math.round(a.ppm)} PPM`;
   }
   if (a.hasComboData && a.totalPunches >= 6 && a.singleShotRatio >= 0.7) {
-    return `Single-Shot Rhythm (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.singleShotRatio * 100)}% Singles)`;
+    return `Single-Shot Rhythm (${grade}): ${Math.round(a.singleShotRatio * 100)}% Singles`;
   }
   if (a.finishPacePpm > a.openingPacePpm * 1.15 && a.finishPacePpm >= 25) {
-    return `Strong Final Kick (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.finishPacePpm)} PPM Finish)`;
+    return `Strong Finish (${grade}): ${Math.round(a.finishPacePpm)} PPM Late`;
   }
   if (a.paceDrop >= 30) {
-    return `Fast Start, Late Fade (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.paceDrop)}% Drop)`;
+    return `Late Fade (${grade}): ${Math.round(a.paceDrop)}% Pace Drop`;
   }
   if (grade === 'A' || grade === 'B+') {
-    return `Sharp Round (${grade}) — ${pluralizePunches(a.totalPunches)} at ${Math.round(a.ppm)} PPM`;
+    return `Sharp Round (${grade}): ${pluralizePunches(a.totalPunches)}, ${Math.round(a.ppm)} PPM`;
   }
-  return `Round Report (${grade}) — ${pluralizePunches(a.totalPunches)} (${Math.round(a.guardDiscipline)}% Guard)`;
+  return `Round Report (${grade}): ${pluralizePunches(a.totalPunches)}, ${Math.round(a.guardDiscipline)}% Guard`;
 }
 
 function buildSpokenScript(
@@ -780,39 +786,6 @@ function buildSpokenScript(
   const paceDrop = Math.round(a.paceDrop);
   const singlePct = Math.round(a.singleShotRatio * 100);
   const punchingDrop = resolvePunchingDropAttribution(a);
-
-  let outputClause: string;
-  if (a.totalPunches === 0) {
-    outputClause = `In ${a.worked} you landed zero punches with ${pluralize(a.lulls, 'lull')}, letting range slip away.`;
-  } else if (a.hasComboData && a.comboCount >= 2) {
-    outputClause = `In ${a.worked} you threw ${pluralizePunches(a.totalPunches)}, ${a.leftPunches} left and ${a.rightPunches} right, firing ${a.comboCount} combos up to ${a.longestCombo} straight.`;
-  } else if (a.hasComboData && a.totalPunches >= 5 && a.singleShotRatio >= 0.65) {
-    outputClause = `In ${a.worked} you threw ${pluralizePunches(a.totalPunches)}, ${a.leftPunches} left and ${a.rightPunches} right, with ${singlePct} percent single shots.`;
-  } else {
-    outputClause = `In ${a.worked} you threw ${pluralizePunches(a.totalPunches)}, ${a.leftPunches} left and ${a.rightPunches} right, holding ${Math.round(a.ppm)} a minute.`;
-  }
-
-  let guardClause: string;
-  if (a.guardDropsWhilePunching > 0 && punchingDrop.side === 'right') {
-    guardClause = `Your right hand dropped ${pluralize(punchingDrop.count, 'time')} on your jab—a counter hook catches you there.`;
-  } else if (a.guardDropsWhilePunching > 0 && punchingDrop.side === 'left') {
-    guardClause = `Your left hand dropped ${pluralize(punchingDrop.count, 'time')} on your cross—watch the counter right.`;
-  } else if (a.guardDropsWhilePunching > 0) {
-    guardClause = `Your free hand dropped ${pluralize(punchingDrop.count, 'time')} mid-punch, leaving your chin exposed.`;
-  } else if (a.lateRoundGuardDrops >= 2) {
-    guardClause = `Fatigue dropped your guard ${pluralize(a.lateRoundGuardDrops, 'time')} in the final third at ${guardPct} percent.`;
-  } else if (a.guardDrops > 0 || guardPct < 85) {
-    const sideWord =
-      a.dominantGuardDropSide === 'left'
-        ? 'left'
-        : a.dominantGuardDropSide === 'right'
-          ? 'right'
-          : 'chin-line';
-    guardClause = `Guard held ${guardPct} percent with ${a.guardDrops} ${sideWord} ${a.guardDrops === 1 ? 'drop' : 'drops'}.`;
-  } else {
-    guardClause = `Guard stayed locked at ${guardPct} percent.`;
-  }
-
   const stanceWord =
     a.detectedStance !== 'unknown' ? `${a.detectedStance} ` : '';
   const hasFootworkCrossIssue =
@@ -822,105 +795,85 @@ function buildSpokenScript(
     a.footworkRating !== 'untracked' &&
     (a.footworkRating === 'flat' || a.flatFootedCount > 0);
 
-  let secondClause: string;
-  if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
-    secondClause = 'Your head froze on the center line after punching.';
+  let factClause: string;
+  if (a.totalPunches === 0) {
+    factClause = `Zero punches in ${a.worked}, ${guardPct}% guard.`;
+  } else if (a.guardDropsWhilePunching > 0) {
+    if (punchingDrop.side === 'right') {
+      factClause = `${pluralizePunches(a.totalPunches)}, right hand dropped ${pluralize(punchingDrop.count, 'time')} on jabs.`;
+    } else if (punchingDrop.side === 'left') {
+      factClause = `${pluralizePunches(a.totalPunches)}, left hand dropped ${pluralize(punchingDrop.count, 'time')} on crosses.`;
+    } else {
+      factClause = `${pluralizePunches(a.totalPunches)}, idle hand dropped ${pluralize(punchingDrop.count, 'time')} mid-punch.`;
+    }
   } else if (hasFootworkCrossIssue) {
-    secondClause = `You crossed your feet ${pluralize(Math.max(1, a.crossedFeetCount), 'time')} at ${Math.round(a.stanceBalancePercent)} percent balance.`;
-  } else if (paceDrop >= 25) {
-    secondClause = `Pace fell ${paceDrop} percent from ${Math.round(a.earlyHalfPpm)} to ${Math.round(a.lateHalfPpm)} a minute.`;
-  } else if (hasFootworkFlatIssue) {
-    secondClause = 'Your feet stayed flat instead of cutting angles.';
-  } else if (a.totalPunches >= 6 && a.finishPacePpm > a.openingPacePpm * 1.15) {
-    secondClause = `Strong ${Math.round(a.finishPacePpm)} PPM finish after a ${Math.round(a.openingPacePpm)} opening.`;
-  } else if (a.lulls > 0) {
-    secondClause = `You stalled into a ${Math.round(a.longestLull)}-second lull.`;
+    factClause = `${pluralizePunches(a.totalPunches)}, crossed feet ${pluralize(Math.max(1, a.crossedFeetCount), 'time')} (${Math.round(a.stanceBalancePercent)}% balance).`;
+  } else if (a.hasComboData && a.totalPunches >= 5 && a.singleShotRatio >= 0.65) {
+    factClause = `${pluralizePunches(a.totalPunches)}, ${singlePct}% single shots, ${guardPct}% guard.`;
+  } else if (a.hasComboData && a.comboCount >= 2) {
+    factClause = `${pluralizePunches(a.totalPunches)}, ${a.comboCount} combos, ${guardPct}% guard.`;
+  } else if (a.guardDrops > 0 || guardPct < 85) {
+    const sideWord =
+      a.dominantGuardDropSide === 'left'
+        ? 'left'
+        : a.dominantGuardDropSide === 'right'
+          ? 'right'
+          : 'guard';
+    factClause = `${pluralizePunches(a.totalPunches)}, ${guardPct}% guard with ${a.guardDrops} ${sideWord} ${a.guardDrops === 1 ? 'drop' : 'drops'}.`;
   } else if (a.footworkRating === 'sharp' && a.stanceBalancePercent >= 90) {
-    secondClause = `Sharp ${stanceWord}footwork held ${Math.round(a.stanceBalancePercent)} percent balance.`;
-  } else if (a.totalPunches === 0) {
-    secondClause = `Head movement stayed ${a.headMovementRating} on the center line.`;
+    factClause = `${pluralizePunches(a.totalPunches)}, ${guardPct}% guard, sharp ${stanceWord}footwork.`;
   } else {
-    secondClause = `Head movement stayed ${a.headMovementRating} with clean exits.`;
+    factClause = `${pluralizePunches(a.totalPunches)} in ${a.worked}, ${guardPct}% guard.`;
   }
 
-  let drillClause: string;
+  let fixClause: string;
   if (a.guardDropsWhilePunching > 0) {
     const hand =
       punchingDrop.side === 'right'
         ? 'right'
         : punchingDrop.side === 'left'
           ? 'left'
-          : 'non-punching';
-    drillClause = `glue your ${hand} glove to your cheekbone on every punch`;
+          : 'idle';
+    fixClause = `Glue ${hand} glove to cheek against counter hooks.`;
   } else if (a.guardDrops > 0 || guardPct < 85) {
-    drillClause = 'snap every punch straight back to chin height';
+    fixClause = 'Snap every punch back to cheek height.';
   } else if (hasFootworkCrossIssue) {
-    drillClause = 'step lead foot first, never bring your ankles together';
+    fixClause = 'Step lead foot first without crossing ankles.';
   } else if (a.hasComboData && a.totalPunches >= 5 && a.singleShotRatio >= 0.65) {
-    drillClause = 'chain your jab into a 1-2-3 instead of resetting';
+    fixClause = 'Chain jabs into 1-2-3 combos instead.';
   } else if (hasFootworkFlatIssue) {
-    drillClause = 'stay on the balls of your feet and pivot off your lead foot after combos';
+    fixClause = 'Stop standing flat; stay on balls of feet.';
   } else if (a.totalPunches > 0 && a.postComboHeadMovementPercent < 40) {
-    drillClause = 'exit every combo with a sharp slip or roll';
+    fixClause = 'Slip off center line after every combo.';
   } else if (paceDrop >= 25) {
-    drillClause = 'keep double jabs snapping in the final minute';
+    fixClause = 'Pace early bursts and snap late double jabs.';
   } else if (a.lulls > 0 || a.totalPunches === 0) {
-    drillClause = 'touch with a probe jab every two seconds and step off an angle';
+    fixClause = 'Pop a probe jab every two seconds.';
   } else {
-    drillClause = 'double up your jab into three-punch flurries and pivot off';
+    fixClause = 'Double the jab into flurries and pivot out.';
   }
 
-  if (persona === 'old_school_cornerman') {
-    return (
-      `Time, kid! ${outputClause} ${guardClause} ${secondClause} ` +
-      `Next round, ${drillClause}. Water up, stay mean.`
-    );
-  }
+  const opener =
+    persona === 'old_school_cornerman'
+      ? 'Time, kid!'
+      : persona === 'calm_technician'
+        ? 'Round audit:'
+        : persona === 'default_female'
+          ? 'Viper check:'
+          : persona === 'drill_sergeant'
+            ? 'On the line!'
+            : persona === 'zen_counterpuncher'
+              ? 'Breathe and reset.'
+              : persona === 'custom'
+                ? 'Corner report:'
+                : 'Listen, champ:';
 
-  if (persona === 'calm_technician') {
-    return (
-      `Round audit at ${a.worked}. ${outputClause} ${guardClause} ${secondClause} ` +
-      `Next-round protocol: ${drillClause}.`
-    );
-  }
-
-  if (persona === 'default_female') {
-    return (
-      `Viper check! ${outputClause} ${guardClause} ${secondClause} ` +
-      `Next round, ${drillClause}. Strike sharp.`
-    );
-  }
-
-  if (persona === 'drill_sergeant') {
-    return (
-      `On the line! ${outputClause} ${guardClause} ${secondClause} ` +
-      `Next round, ${drillClause}. Move with purpose!`
-    );
-  }
-
-  if (persona === 'zen_counterpuncher') {
-    return (
-      `Breathe and reset. ${outputClause} ${guardClause} ${secondClause} ` +
-      `Next round, ${drillClause}. Stay loose.`
-    );
-  }
-
-  if (persona === 'custom') {
-    return (
-      `Corner report at ${a.worked}. ${outputClause} ${guardClause} ${secondClause} ` +
-      `Next round, ${drillClause}. Stay sharp.`
-    );
-  }
-
-  return (
-    `Eyes on me, champ! ${outputClause} ${guardClause} ${secondClause} ` +
-    `Next round, ${drillClause}. Take the fight.`
-  );
+  return `${opener} ${factClause} ${fixClause}`;
 }
 
 /**
- * Offline, deterministic Loop-2 summary adapter generating a 15–25s (~45–70 word)
- * fight-specific cornerman breakdown and structured scorecard directly from `RoundTelemetry`.
+ * Offline, deterministic Loop-2 summary adapter generating concise, scannable
+ * fight-specific cornerman feedback and structured scorecard directly from `RoundTelemetry`.
  */
 export class DeterministicSummaryAdapter implements SummaryAdapter {
   readonly id = 'deterministic';

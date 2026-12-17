@@ -2,10 +2,7 @@ import type { CornermanSummary } from '../core/types';
 
 export interface SummaryModalProps {
   summary: CornermanSummary;
-  isSpeaking: boolean;
-  voiceEnabled: boolean;
   recordedVideoUrl: string | null;
-  onToggleSpeech: () => void;
   onNextRound: () => void;
   onDone: () => void;
 }
@@ -23,18 +20,17 @@ function formatTitleCase(value: string): string {
 
 export function SummaryModal({
   summary,
-  isSpeaking,
-  voiceEnabled,
   recordedVideoUrl,
-  onToggleSpeech,
   onNextRound,
   onDone,
 }: SummaryModalProps) {
-  const { scorecard, headline, spokenText, strengths, improvements } = summary;
+  const { scorecard, headline, strengths, improvements } = summary;
   const headMovementLabel = formatTitleCase(scorecard.headMovement);
   const footworkRating = scorecard.footworkRating ?? 'untracked';
   const stanceBalancePercent = scorecard.stanceBalancePercent ?? 100;
   const detectedStance = scorecard.detectedStance ?? 'unknown';
+  const conciseStrengths = strengths.slice(0, 2);
+  const conciseImprovements = improvements.slice(0, 2);
 
   return (
     <div
@@ -58,26 +54,9 @@ export function SummaryModal({
           )}
         </header>
 
-        <section className="spoken-card" aria-label="Spoken breakdown">
-          <p className="spoken-text">{spokenText}</p>
-          <div className="spoken-actions">
-            <button
-              type="button"
-              className="btn btn-secondary btn-compact"
-              onClick={onToggleSpeech}
-              disabled={!voiceEnabled && !isSpeaking}
-            >
-              {isSpeaking ? 'Stop Audio' : 'Replay Breakdown'}
-            </button>
-            {!voiceEnabled && (
-              <span className="muted-hint">Voice muted in settings</span>
-            )}
-          </div>
-        </section>
-
         <dl className="scorecard-grid" aria-label="Round scorecard">
           <div className="scorecard-cell">
-            <dt className="scorecard-label">Time Worked</dt>
+            <dt className="scorecard-label">Worked</dt>
             <dd className="scorecard-value tabular">
               {formatClockDuration(scorecard.elapsedSeconds)}{' '}
               <span className="scorecard-sub">
@@ -95,24 +74,20 @@ export function SummaryModal({
             </dd>
           </div>
           <div className="scorecard-cell">
-            <dt className="scorecard-label">Guard Discipline</dt>
+            <dt className="scorecard-label">Guard</dt>
             <dd className="scorecard-value tabular">
-              {Math.round(scorecard.guardDisciplinePercent)}%
+              {Math.round(scorecard.guardDisciplinePercent)}%{' '}
+              <span className="scorecard-sub">
+                ({scorecard.guardDrops} {scorecard.guardDrops === 1 ? 'drop' : 'drops'})
+              </span>
             </dd>
           </div>
           <div className="scorecard-cell">
-            <dt className="scorecard-label">Pace Drop-Off</dt>
+            <dt className="scorecard-label">Pace & Head</dt>
             <dd className="scorecard-value tabular">
-              {Math.round(scorecard.paceDropOffPercent)}%
+              {Math.round(scorecard.punchesPerMinute)} PPM{' '}
+              <span className="scorecard-sub">· {headMovementLabel}</span>
             </dd>
-          </div>
-          <div className="scorecard-cell">
-            <dt className="scorecard-label">Head Movement</dt>
-            <dd className="scorecard-value">{headMovementLabel}</dd>
-          </div>
-          <div className="scorecard-cell">
-            <dt className="scorecard-label">Guard Drops</dt>
-            <dd className="scorecard-value tabular">{scorecard.guardDrops}</dd>
           </div>
           <div className="scorecard-cell scorecard-cell-wide">
             <dt className="scorecard-label">Footwork</dt>
@@ -139,8 +114,8 @@ export function SummaryModal({
           <section className="feedback-block">
             <h3 className="feedback-heading">What Worked</h3>
             <ul className="feedback-list">
-              {strengths.map((item) => (
-                <li key={item}>{item}</li>
+              {conciseStrengths.map((item, idx) => (
+                <li key={`${idx}-${item}`}>{item}</li>
               ))}
             </ul>
           </section>
@@ -148,8 +123,8 @@ export function SummaryModal({
           <section className="feedback-block">
             <h3 className="feedback-heading">Next Round Focus</h3>
             <ul className="feedback-list">
-              {improvements.map((item) => (
-                <li key={item}>{item}</li>
+              {conciseImprovements.map((item, idx) => (
+                <li key={`${idx}-${item}`}>{item}</li>
               ))}
             </ul>
           </section>

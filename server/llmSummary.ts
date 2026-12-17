@@ -11,7 +11,7 @@ const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const MAX_HEADLINE_LENGTH = 240;
 const MAX_SPOKEN_TEXT_LENGTH = 1500;
 const MAX_BULLET_LENGTH = 400;
-const MAX_STRENGTHS = 3;
+const MAX_STRENGTHS = 2;
 const MAX_IMPROVEMENTS = 2;
 const MAX_KEY_MOMENTS = 6;
 
@@ -166,9 +166,11 @@ function buildPrompts(
     '- Name the exact boxing counter risk when diagnosing a defensive flaw (for example, dropping the right hand on the jab exposes the chin to a counter left hook).',
     '- Prescribe 1 crisp, drillable next-round adjustment in the persona authentic voice.',
     '- Reference ONLY exact numbers provided without inventing unrecorded punches or stats.',
-    '- spokenText must be 45-70 words (15-25 seconds spoken), one crisp paragraph with zero newlines or control characters.',
-    '- strengths: 1 to 3 concise, data-backed bullets.',
-    '- improvements: 1 to 2 actionable, drillable next-round focuses.',
+    '- Keep feedback ultra-concise and scannable at a 3-second glance between rounds.',
+    '- headline: <= 8 words, crisp and concrete.',
+    '- strengths: 1 to 2 ultra-short data-backed bullets (<= 12 words each).',
+    '- improvements: 1 to 2 specific, drillable next-round fixes (<= 14 words each).',
+    '- spokenText: <= 28 words (1 to 2 short sentences, zero newlines or control characters).',
     '- Do not include markdown, emojis, or control characters.',
   ].join('\n');
 

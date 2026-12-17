@@ -43,8 +43,33 @@ function countWords(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
+function assertConciseSummary(summary: {
+  headline: string;
+  strengths: string[];
+  improvements: string[];
+  spokenText: string;
+}): void {
+  expect(countWords(summary.headline)).toBeGreaterThan(0);
+  expect(countWords(summary.headline)).toBeLessThanOrEqual(10);
+  expect(summary.strengths.length).toBeGreaterThanOrEqual(1);
+  expect(summary.strengths.length).toBeLessThanOrEqual(2);
+  for (const bullet of summary.strengths) {
+    expect(countWords(bullet)).toBeGreaterThan(0);
+    expect(countWords(bullet)).toBeLessThanOrEqual(14);
+  }
+  expect(summary.improvements.length).toBeGreaterThanOrEqual(1);
+  expect(summary.improvements.length).toBeLessThanOrEqual(2);
+  for (const bullet of summary.improvements) {
+    expect(countWords(bullet)).toBeGreaterThan(0);
+    expect(countWords(bullet)).toBeLessThanOrEqual(16);
+  }
+  const spokenWords = countWords(summary.spokenText);
+  expect(spokenWords).toBeGreaterThanOrEqual(10);
+  expect(spokenWords).toBeLessThanOrEqual(30);
+}
+
 describe('DeterministicSummaryAdapter', () => {
-  it('generates a 15-25s (~40-65 word) persona-flavored breakdown and complete scorecard', async () => {
+  it('generates concise, persona-flavored feedback (<=10w headline, 1-2 bullets, <=30w spokenText) and complete scorecard', async () => {
     const adapter = new DeterministicSummaryAdapter();
     expect(adapter.id).toBe('deterministic');
 
@@ -62,20 +87,13 @@ describe('DeterministicSummaryAdapter', () => {
 
       expect(summary.source).toBe('deterministic');
       expect(summary.persona).toBe(persona);
-      expect(summary.headline.length).toBeGreaterThan(0);
-      expect(summary.strengths.length).toBeGreaterThanOrEqual(1);
-      expect(summary.improvements.length).toBeGreaterThanOrEqual(1);
-      expect(summary.improvements.length).toBeLessThanOrEqual(2);
+      assertConciseSummary(summary);
 
       const lowerSpoken = summary.spokenText.toLowerCase();
       for (const cliche of bannedCliches) {
         expect(lowerSpoken).not.toContain(cliche);
       }
       scripts.add(summary.spokenText);
-
-      const words = countWords(summary.spokenText);
-      expect(words).toBeGreaterThanOrEqual(40);
-      expect(words).toBeLessThanOrEqual(68);
 
       expect(summary.scorecard).toMatchObject({
         roundDurationSeconds: 180,
@@ -92,7 +110,7 @@ describe('DeterministicSummaryAdapter', () => {
       expect(summary.scorecard.grade).toMatch(/^[A-F][+-]?$/);
     }
 
-    // All 5 personas generate genuinely distinct coaching voice phrasing
+    // All 7 personas generate genuinely distinct coaching voice phrasing
     expect(scripts.size).toBe(VOICE_PERSONA_IDS.length);
   });
 
@@ -122,16 +140,14 @@ describe('DeterministicSummaryAdapter', () => {
       persona: 'calm_technician',
     });
 
+    assertConciseSummary(summary);
     expect(summary.spokenText).toContain('14s');
     expect(summary.spokenText).not.toContain('NaN');
     expect(summary.scorecard.roundDurationSeconds).toBe(15);
     expect(summary.scorecard.grade).toBe('D');
-    expect(summary.improvements.length).toBeGreaterThanOrEqual(1);
-    expect(countWords(summary.spokenText)).toBeGreaterThanOrEqual(40);
-    expect(countWords(summary.spokenText)).toBeLessThanOrEqual(68);
   });
 
-  it('awards top grade and positive strengths for crisp high-output disciplined rounds', async () => {
+  it('awards top grade and up to 2 crisp strengths for high-output disciplined rounds', async () => {
     const adapter = new DeterministicSummaryAdapter();
     const sharpRound = makeTelemetry({
       totalPunches: 180,
@@ -155,12 +171,13 @@ describe('DeterministicSummaryAdapter', () => {
       persona: 'default_male',
     });
 
+    assertConciseSummary(summary);
     expect(summary.scorecard.grade).toBe('A');
     expect(summary.headline).toContain('(A)');
-    expect(summary.strengths.length).toBe(3);
+    expect(summary.strengths.length).toBe(2);
   });
 
-  it('diagnoses guard drops while punching, single-shot rhythm, 3-phase pace, and post-combo head exits specifically', async () => {
+  it('diagnoses guard drops while punching, single-shot rhythm, and post-combo head exits concisely', async () => {
     const adapter = new DeterministicSummaryAdapter();
     const flawedRound = makeTelemetry({
       roundDurationSeconds: 120,
@@ -193,11 +210,10 @@ describe('DeterministicSummaryAdapter', () => {
       persona: 'old_school_cornerman',
     });
 
+    assertConciseSummary(summary);
     expect(summary.spokenText).toContain('Time, kid!');
     expect(summary.spokenText.toLowerCase()).toContain('right hand dropped');
     expect(summary.spokenText.toLowerCase()).toContain('counter hook');
-    expect(summary.spokenText.toLowerCase()).toContain('78 percent single shots');
-    expect(summary.spokenText.toLowerCase()).toContain('center line');
     expect(
       summary.improvements.some(
         (item) =>
@@ -208,12 +224,9 @@ describe('DeterministicSummaryAdapter', () => {
     expect(
       summary.improvements.some((item) => item.includes('78%') && item.includes('1-2-3')),
     ).toBe(true);
-    const words = countWords(summary.spokenText);
-    expect(words).toBeGreaterThanOrEqual(45);
-    expect(words).toBeLessThanOrEqual(68);
   });
 
-  it('highlights combo flurries, strong 3-phase finish, and late-round guard fade when applicable', async () => {
+  it('highlights combo flurries, strong 3-phase finish, and late-round guard fade concisely', async () => {
     const adapter = new DeterministicSummaryAdapter();
     const flurryRound = makeTelemetry({
       roundDurationSeconds: 90,
@@ -250,12 +263,10 @@ describe('DeterministicSummaryAdapter', () => {
       persona: 'default_female',
     });
 
-    expect(summary.strengths.some((s) => s.includes('7 combinations') && s.includes('4-punch flurry'))).toBe(true);
+    assertConciseSummary(summary);
+    expect(summary.strengths.some((s) => s.includes('7 combos') && s.includes('4 punches'))).toBe(true);
     expect(summary.strengths.some((s) => s.includes('72 PPM') && s.includes('42 PPM'))).toBe(true);
-    expect(summary.strengths.some((s) => s.includes('80%'))).toBe(true);
     expect(summary.improvements.some((i) => i.toLowerCase().includes('final third'))).toBe(true);
-    expect(countWords(summary.spokenText)).toBeGreaterThanOrEqual(40);
-    expect(countWords(summary.spokenText)).toBeLessThanOrEqual(68);
   });
 
   it('defaults legacy telemetry footwork fields gracefully without inventing footwork criticism', async () => {
@@ -266,6 +277,7 @@ describe('DeterministicSummaryAdapter', () => {
       persona: 'default_male',
     });
 
+    assertConciseSummary(summary);
     expect(summary.scorecard.footworkRating).toBe('untracked');
     expect(summary.scorecard.stanceBalancePercent).toBe(100);
     expect(summary.scorecard.detectedStance).toBe('unknown');
@@ -281,7 +293,7 @@ describe('DeterministicSummaryAdapter', () => {
     expect(combinedText).not.toContain('ankles together');
   });
 
-  it('weaves crossed-feet, flat-footed, and sharp footwork insights within 40-68 spoken words across all 7 personas', async () => {
+  it('weaves crossed-feet, flat-footed, and sharp footwork insights concisely across all 7 personas', async () => {
     const adapter = new DeterministicSummaryAdapter();
 
     // 1. Crossed feet -> prescribes lead-foot-first drill & cites balance
@@ -307,6 +319,7 @@ describe('DeterministicSummaryAdapter', () => {
         telemetry: crossedTelemetry,
         persona,
       });
+      assertConciseSummary(summary);
       expect(summary.scorecard.footworkRating).toBe('active');
       expect(summary.scorecard.stanceBalancePercent).toBe(78);
       expect(summary.scorecard.detectedStance).toBe('orthodox');
@@ -315,10 +328,7 @@ describe('DeterministicSummaryAdapter', () => {
           item.toLowerCase().includes('step lead foot first'),
         ),
       ).toBe(true);
-      expect(summary.spokenText.toLowerCase()).toContain('crossed your feet 3 times');
-      const words = countWords(summary.spokenText);
-      expect(words).toBeGreaterThanOrEqual(40);
-      expect(words).toBeLessThanOrEqual(68);
+      expect(summary.spokenText.toLowerCase()).toContain('crossed feet 3 times');
     }
 
     // 2. Flat-footed -> prescribes balls-of-feet pivot drill
@@ -346,6 +356,7 @@ describe('DeterministicSummaryAdapter', () => {
         telemetry: flatTelemetry,
         persona,
       });
+      assertConciseSummary(summary);
       expect(summary.scorecard.footworkRating).toBe('flat');
       expect(summary.scorecard.detectedStance).toBe('southpaw');
       expect(
@@ -354,9 +365,6 @@ describe('DeterministicSummaryAdapter', () => {
         ),
       ).toBe(true);
       expect(summary.spokenText.toLowerCase()).toContain('flat');
-      const words = countWords(summary.spokenText);
-      expect(words).toBeGreaterThanOrEqual(40);
-      expect(words).toBeLessThanOrEqual(68);
     }
 
     // 3. Sharp footwork -> praised in strengths & spoken script
@@ -387,14 +395,13 @@ describe('DeterministicSummaryAdapter', () => {
       telemetry: sharpFootworkTelemetry,
       persona: 'calm_technician',
     });
+    assertConciseSummary(sharpSummary);
     expect(
       sharpSummary.strengths.some(
         (s) => s.toLowerCase().includes('sharp') && s.toLowerCase().includes('98%'),
       ),
     ).toBe(true);
     expect(sharpSummary.spokenText.toLowerCase()).toContain('sharp orthodox footwork');
-    expect(countWords(sharpSummary.spokenText)).toBeGreaterThanOrEqual(40);
-    expect(countWords(sharpSummary.spokenText)).toBeLessThanOrEqual(68);
 
     // 4. Adversarial NaN/Infinity & contradictory untracked footwork telemetry sanitizes cleanly
     const weirdFootwork = await adapter.generateSummary({
@@ -409,6 +416,7 @@ describe('DeterministicSummaryAdapter', () => {
       }),
       persona: 'default_male',
     });
+    assertConciseSummary(weirdFootwork);
     expect(weirdFootwork.scorecard.footworkRating).toBe('untracked');
     expect(weirdFootwork.scorecard.stanceBalancePercent).toBe(100);
     expect(weirdFootwork.scorecard.detectedStance).toBe('unknown');
@@ -426,6 +434,7 @@ describe('DeterministicSummaryAdapter', () => {
       }),
       persona: 'old_school_cornerman',
     });
+    assertConciseSummary(contradictoryUntracked);
     expect(contradictoryUntracked.scorecard.footworkRating).toBe('untracked');
     expect(contradictoryUntracked.scorecard.stanceBalancePercent).toBe(100);
     expect(contradictoryUntracked.scorecard.detectedStance).toBe('unknown');
