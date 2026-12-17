@@ -15,12 +15,17 @@ import type {
 import {
   VOICE_PERSONAS,
 } from '../../src/core/voice.js';
-import { createBoxingMateServer } from '../app.js';
+import {
+  createBoxingMateServer,
+  stripServerBasePath,
+} from '../app.js';
 import {
   CANONICAL_PORT,
+  DEFAULT_BASE_PATH,
   DEV_API_PORT,
   loadEnvFile,
   loadServerConfig,
+  normalizeServerBasePath,
   parseDotEnv,
   resolveLlmStatus,
   resolveTtsStatus,
@@ -329,6 +334,71 @@ describe('server/config (.env & ServerConfig)', () => {
     expect(devApiDockerConfig.host).toBe('0.0.0.0');
     expect(devApiDockerConfig.port).toBe(5853);
   });
+
+  it('normalizes and validates BASE_PATH (default /boxing-mate, "/" -> "", rejects control chars / .. / //)', () => {
+    expect(DEFAULT_BASE_PATH).toBe('/boxing-mate');
+    expect(normalizeServerBasePath(undefined)).toBe('/boxing-mate');
+    expect(normalizeServerBasePath('')).toBe('/boxing-mate');
+    expect(normalizeServerBasePath('   ')).toBe('/boxing-mate');
+    expect(normalizeServerBasePath('/')).toBe('');
+    expect(normalizeServerBasePath('/boxing-mate')).toBe('/boxing-mate');
+    expect(normalizeServerBasePath('/boxing-mate/')).toBe('/boxing-mate');
+    expect(normalizeServerBasePath('boxing-mate')).toBe('/boxing-mate');
+    expect(normalizeServerBasePath('boxing-mate/')).toBe('/boxing-mate');
+    expect(normalizeServerBasePath('/apps/boxing-mate/')).toBe('/apps/boxing-mate');
+    expect(normalizeServerBasePath('/boxing_mate-v1.0/')).toBe(
+      '/boxing_mate-v1.0',
+    );
+
+    for (const unsafe of [
+      'javascript:alert(1)',
+      'data:text/html,hi',
+      'http://evil.com/boxing-mate',
+      'https://evil.com/boxing-mate',
+      'https:evil',
+      '//evil.example.com',
+      '///',
+      '/boxing-mate//',
+      '../secret',
+      '/boxing-mate/..',
+      '/boxing-mate/.',
+      '/boxing-mate/../secret',
+      '/boxing-mate/%2e%2e',
+      '/boxing-mate/..%2fsecret',
+      '/boxing-mate/foo%20bar',
+      '/boxing-mate/./sub',
+      '/boxing-mate\\evil',
+      '/boxing-mate\u0000',
+      '/boxing-mate\n',
+      '/boxing mate',
+      '/boxing-mate?x=1',
+      '/boxing-mate#frag',
+      '/boxing-mate/bad$seg',
+    ]) {
+      expect(normalizeServerBasePath(unsafe)).toBe('/boxing-mate');
+    }
+
+    const defaultCfg = loadServerConfig({ loadDotEnv: false, env: {} });
+    expect(defaultCfg.basePath).toBe('/boxing-mate');
+
+    const rootCfg = loadServerConfig({
+      loadDotEnv: false,
+      env: { BASE_PATH: '/' },
+    });
+    expect(rootCfg.basePath).toBe('');
+
+    const customCfg = loadServerConfig({
+      loadDotEnv: false,
+      env: { BASE_PATH: 'custom-gym/' },
+    });
+    expect(customCfg.basePath).toBe('/custom-gym');
+
+    const rejectedCfg = loadServerConfig({
+      loadDotEnv: false,
+      env: { BASE_PATH: '/boxing-mate/../etc' },
+    });
+    expect(rejectedCfg.basePath).toBe('/boxing-mate');
+  });
 });
 
 describe('Boxing Mate HTTP Server (real socket tests)', () => {
@@ -393,6 +463,7 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(JSON.parse(bodyText)).toEqual({
       ok: true,
       port,
+      basePath: '/boxing-mate',
       llm: { configured: true, provider: 'gemini' },
       tts: { configured: true, provider: 'local' },
     });
@@ -1353,6 +1424,275 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     }
   });
 
+  it('serves both /boxing-mate/* prefixed routes and Tailscale-stripped /* routes without redirect loops, blocks partial prefixes, and preserves security checks under prefix', async () => {
+    expect(stripServerBasePath('/boxing-mate', '/boxing-mate')).toBe('/');
+    expect(stripServerBasePath('/boxing-mate/', '/boxing-mate')).toBe('/');
+    expect(
+      stripServerBasePath('/boxing-mate/api/health', '/boxing-mate'),
+    ).toBe('/api/health');
+    expect(
+      stripServerBasePath('/boxing-mate-other/api/health', '/boxing-mate'),
+    ).toBe('/boxing-mate-other/api/health');
+    expect(stripServerBasePath('/api/health', '')).toBe('/api/health');
+
+    const sandboxDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-prefix-'));
+    tempDirs.push(sandboxDir);
+
+    const distDir = path.join(sandboxDir, 'dist');
+    const outsideSecret = path.join(sandboxDir, 'secret.txt');
+    await fs.mkdir(path.join(distDir, 'assets'), { recursive: true });
+    await fs.writeFile(outsideSecret, 'TOP_SECRET_DATA', 'utf8');
+    await fs.writeFile(
+      path.join(distDir, 'index.html'),
+      '<!doctype html><html><body>Boxing Mate Prefixed SPA</body></html>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(distDir, 'assets', 'main.js'),
+      'console.log("prefixed ok");',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(distDir, 'icon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(distDir, 'manifest.webmanifest'),
+      '{"name":"Boxing Mate","start_url":"/boxing-mate/"}',
+      'utf8',
+    );
+    await fs.symlink(outsideSecret, path.join(distDir, 'escape-link.txt'));
+
+    const sampleBytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x01]);
+    const { baseUrl, host, port } = await startServer({
+      config: {
+        distDir,
+        basePath: '/boxing-mate',
+        llmProvider: 'none',
+        ttsProvider: 'openai',
+        openaiApiKey: 'sk-prefix-test',
+      },
+      ttsFetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'audio/mpeg' },
+        arrayBuffer: async () => sampleBytes.buffer.slice(0),
+      }),
+    });
+
+    // 1. Tailscale-stripped routes (e.g. `tailscale funnel --bg --set-path /boxing-mate 5852`) NEVER redirect
+    const strippedRoot = await fetch(`${baseUrl}/`, { redirect: 'manual' });
+    expect(strippedRoot.status).toBe(200);
+    expect(strippedRoot.headers.get('location')).toBeNull();
+    expect(await strippedRoot.text()).toContain('Boxing Mate Prefixed SPA');
+
+    const strippedHealth = await fetch(`${baseUrl}/api/health`);
+    expect(strippedHealth.status).toBe(200);
+    expect(await strippedHealth.json()).toEqual({
+      ok: true,
+      port,
+      basePath: '/boxing-mate',
+      llm: { configured: false, provider: 'none' },
+      tts: { configured: true, provider: 'openai' },
+    });
+
+    const strippedSummary = await fetch(`${baseUrl}/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'default_male',
+        telemetry: makeTelemetry(),
+      }),
+    });
+    expect(strippedSummary.status).toBe(200);
+
+    const strippedTts = await fetch(`${baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Guard tight!', persona: 'default_male' }),
+    });
+    expect(strippedTts.status).toBe(200);
+
+    const strippedAsset = await fetch(`${baseUrl}/assets/main.js`);
+    expect(strippedAsset.status).toBe(200);
+    expect(strippedAsset.headers.get('cache-control')).toBe(
+      'public, max-age=31536000, immutable',
+    );
+
+    // 2. Direct /boxing-mate/* prefixed routes
+    const prefixedNoSlash = await fetch(`${baseUrl}/boxing-mate`, {
+      redirect: 'manual',
+    });
+    expect(prefixedNoSlash.status).toBe(200);
+    expect(prefixedNoSlash.headers.get('location')).toBeNull();
+    expect(await prefixedNoSlash.text()).toContain('Boxing Mate Prefixed SPA');
+
+    const prefixedSlash = await fetch(`${baseUrl}/boxing-mate/`, {
+      redirect: 'manual',
+    });
+    expect(prefixedSlash.status).toBe(200);
+    expect(await prefixedSlash.text()).toContain('Boxing Mate Prefixed SPA');
+
+    const prefixedHealth = await fetch(`${baseUrl}/boxing-mate/api/health`);
+    expect(prefixedHealth.status).toBe(200);
+    expect(await prefixedHealth.json()).toEqual({
+      ok: true,
+      port,
+      basePath: '/boxing-mate',
+      llm: { configured: false, provider: 'none' },
+      tts: { configured: true, provider: 'openai' },
+    });
+
+    const prefixedSummary = await fetch(`${baseUrl}/boxing-mate/api/summary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        persona: 'old_school_cornerman',
+        telemetry: makeTelemetry(),
+      }),
+    });
+    expect(prefixedSummary.status).toBe(200);
+    expect(((await prefixedSummary.json()) as CornermanSummary).source).toBe(
+      'deterministic',
+    );
+
+    const prefixedTts = await fetch(`${baseUrl}/boxing-mate/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Snap that jab!', persona: 'default_male' }),
+    });
+    expect(prefixedTts.status).toBe(200);
+    expect(Buffer.from(await prefixedTts.arrayBuffer())).toEqual(
+      Buffer.from(sampleBytes),
+    );
+
+    const prefixedAsset = await fetch(`${baseUrl}/boxing-mate/assets/main.js`);
+    expect(prefixedAsset.status).toBe(200);
+    expect(prefixedAsset.headers.get('content-type')).toContain(
+      'application/javascript',
+    );
+    expect(prefixedAsset.headers.get('cache-control')).toBe(
+      'public, max-age=31536000, immutable',
+    );
+    expect(await prefixedAsset.text()).toContain('prefixed ok');
+
+    const prefixedManifest = await fetch(
+      `${baseUrl}/boxing-mate/manifest.webmanifest`,
+    );
+    expect(prefixedManifest.status).toBe(200);
+    expect(prefixedManifest.headers.get('content-type')).toContain(
+      'application/manifest+json',
+    );
+
+    const prefixedIcon = await fetch(`${baseUrl}/boxing-mate/icon.svg`);
+    expect(prefixedIcon.status).toBe(200);
+    expect(prefixedIcon.headers.get('content-type')).toContain('image/svg+xml');
+
+    const prefixedSpa = await fetch(`${baseUrl}/boxing-mate/session/round-2`);
+    expect(prefixedSpa.status).toBe(200);
+    expect(await prefixedSpa.text()).toContain('Boxing Mate Prefixed SPA');
+
+    expect((await fetch(`${baseUrl}/boxing-mate/assets/missing.js`)).status).toBe(
+      404,
+    );
+    expect((await fetch(`${baseUrl}/boxing-mate/api/unknown`)).status).toBe(404);
+    expect(
+      (await fetch(`${baseUrl}/boxing-mate/`, { method: 'POST' })).status,
+    ).toBe(405);
+    expect(
+      (await fetch(`${baseUrl}/boxing-mate/api/health`, { method: 'POST' }))
+        .status,
+    ).toBe(405);
+    expect(
+      (await fetch(`${baseUrl}/boxing-mate/api/summary`, { method: 'GET' }))
+        .status,
+    ).toBe(405);
+
+    // 3. Partial segment prefix MUST NOT match /boxing-mate
+    const partialApiHealth = await fetch(
+      `${baseUrl}/boxing-mate-other/api/health`,
+    );
+    expect(partialApiHealth.headers.get('content-type')).not.toContain(
+      'application/json',
+    );
+    expect(await partialApiHealth.text()).toContain('Boxing Mate Prefixed SPA');
+
+    const partialAsset = await fetch(
+      `${baseUrl}/boxing-mate-other/assets/main.js`,
+    );
+    expect(partialAsset.status).toBe(404);
+
+    const partialSummary = await fetch(
+      `${baseUrl}/boxing-mate-evil/api/summary`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          persona: 'default_male',
+          telemetry: makeTelemetry(),
+        }),
+      },
+    );
+    expect(partialSummary.status).toBe(405);
+
+    // 4. Path traversal, NUL bytes, protocol-relative //, and symlink escapes blocked under prefix
+    for (const traversalPath of [
+      '/boxing-mate/../secret.txt',
+      '/boxing-mate/%2e%2e/secret.txt',
+      '/boxing-mate/%2e%2e%2fsecret.txt',
+      '/boxing-mate/..%2fsecret.txt',
+      '/boxing-mate/..',
+      '/boxing-mate/../api/health',
+      '/boxing-mate/%2e%2e/api/health',
+      '/boxing-mate/escape-link.txt',
+    ]) {
+      const resTraversal = await sendRawHttpRequest({
+        host,
+        port,
+        method: 'GET',
+        path: traversalPath,
+      });
+      expect(resTraversal.statusCode).toBe(403);
+      expect(resTraversal.body).not.toContain('TOP_SECRET_DATA');
+    }
+
+    for (const badReqPath of [
+      '/boxing-mate/%00',
+      '/boxing-mate/index.html%00.js',
+      '/boxing-mate//evil.com/assets/main.js',
+      '/boxing-mate//api/health',
+    ]) {
+      const resBad = await sendRawHttpRequest({
+        host,
+        port,
+        method: 'GET',
+        path: badReqPath,
+      });
+      expect(resBad.statusCode).toBe(400);
+    }
+
+    // 5. Explicit root basePath: '' disables prefix stripping
+    const rootServer = await startServer({
+      config: { distDir, basePath: '', llmProvider: 'none', ttsProvider: 'none' },
+    });
+    const rootHealth = await fetch(`${rootServer.baseUrl}/api/health`);
+    expect(rootHealth.status).toBe(200);
+    expect(await rootHealth.json()).toEqual({
+      ok: true,
+      port: rootServer.port,
+      basePath: '',
+      llm: { configured: false, provider: 'none' },
+      tts: { configured: false, provider: 'none' },
+    });
+    const nonPrefixedHealth = await fetch(
+      `${rootServer.baseUrl}/boxing-mate/api/health`,
+    );
+    expect(nonPrefixedHealth.headers.get('content-type')).not.toContain(
+      'application/json',
+    );
+  });
+
   it('synthesizes speech via ElevenLabs, OpenAI, and Local TTS on POST /api/tts', async () => {
     const sampleBytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x01]);
     const sampleMp3 = Buffer.from(sampleBytes);
@@ -1880,6 +2220,7 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(await res.json()).toEqual({
       ok: true,
       port: addr.port,
+      basePath: '/boxing-mate',
       llm: { configured: false, provider: 'none' },
       tts: { configured: false, provider: 'none' },
     });
@@ -2039,23 +2380,32 @@ describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', (
     expect(kokoroBlock).toContain('"127.0.0.1:8880:8880"');
   });
 
-  it('preserves vite.config.ts defaults and supports VITE_HOST / VITE_API_PROXY_TARGET overrides', async () => {
+  it('preserves vite.config.ts defaults and supports VITE_HOST, VITE_API_PROXY_TARGET, and VITE_BASE_PATH overrides', async () => {
     vi.stubEnv('VITE_HOST', '');
     vi.stubEnv('VITE_API_PROXY_TARGET', '');
+    vi.stubEnv('VITE_BASE_PATH', '');
     vi.resetModules();
 
+    type ViteProxyEntry =
+      | string
+      | { target?: string; rewrite?: (p: string) => string };
+
     const defaultMod = (await import('../../vite.config.js')) as {
+      base: string;
       default: {
+        base?: string;
         server?: {
           host?: string;
           port?: number;
           strictPort?: boolean;
           allowedHosts?: string[];
-          proxy?: Record<string, string>;
+          proxy?: Record<string, ViteProxyEntry>;
         };
         preview?: { host?: string; port?: number };
       };
     };
+    expect(defaultMod.base).toBe('/boxing-mate/');
+    expect(defaultMod.default.base).toBe('/boxing-mate/');
     expect(defaultMod.default.server?.host).toBe('127.0.0.1');
     expect(defaultMod.default.server?.port).toBe(5852);
     expect(defaultMod.default.server?.strictPort).toBe(true);
@@ -2063,19 +2413,345 @@ describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', (
     expect(defaultMod.default.server?.proxy?.['/api']).toBe(
       'http://127.0.0.1:5853',
     );
+    const prefixedProxy = defaultMod.default.server?.proxy?.[
+      '/boxing-mate/api'
+    ] as { target?: string; rewrite?: (p: string) => string } | undefined;
+    expect(prefixedProxy?.target).toBe('http://127.0.0.1:5853');
+    expect(prefixedProxy?.rewrite?.('/boxing-mate/api/health')).toBe(
+      '/api/health',
+    );
+    expect(prefixedProxy?.rewrite?.('/boxing-mate/api')).toBe('/api');
     expect(defaultMod.default.preview?.host).toBe('127.0.0.1');
     expect(defaultMod.default.preview?.port).toBe(5852);
 
     vi.stubEnv('VITE_HOST', '0.0.0.0');
     vi.stubEnv('VITE_API_PROXY_TARGET', 'http://boxing-mate-api-dev:5853');
+    vi.stubEnv('VITE_BASE_PATH', 'custom-gym');
     vi.resetModules();
 
     const overrideMod = (await import('../../vite.config.js')) as typeof defaultMod;
+    expect(overrideMod.base).toBe('/custom-gym/');
+    expect(overrideMod.default.base).toBe('/custom-gym/');
     expect(overrideMod.default.server?.host).toBe('0.0.0.0');
     expect(overrideMod.default.server?.proxy?.['/api']).toBe(
       'http://boxing-mate-api-dev:5853',
     );
+    const customProxy = overrideMod.default.server?.proxy?.[
+      '/custom-gym/api'
+    ] as { target?: string; rewrite?: (p: string) => string } | undefined;
+    expect(customProxy?.target).toBe('http://boxing-mate-api-dev:5853');
+    expect(customProxy?.rewrite?.('/custom-gym/api/tts')).toBe('/api/tts');
     expect(overrideMod.default.preview?.host).toBe('0.0.0.0');
+
+    vi.stubEnv('VITE_BASE_PATH', '/');
+    vi.resetModules();
+    const rootMod = (await import('../../vite.config.js')) as typeof defaultMod;
+    expect(rootMod.base).toBe('/');
+    expect(rootMod.default.base).toBe('/');
+    expect(rootMod.default.server?.proxy?.['/api']).toBe(
+      'http://boxing-mate-api-dev:5853',
+    );
+    expect(Object.keys(rootMod.default.server?.proxy ?? {})).toEqual(['/api']);
+  });
+
+  it('builds dist/index.html and base-independent manifest.webmanifest for both /boxing-mate/ and VITE_BASE_PATH=/ and serves them via Node server, Vite Dev, and Vite Preview without 302 loops', async () => {
+    const tempBuildOut = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-vite-dist-'));
+    const rootBuildOut = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-vite-root-'));
+    let prodServer: http.Server | null = null;
+    let rootProdServer: http.Server | null = null;
+    let apiBackend: http.Server | null = null;
+    let devServer: { close(): Promise<void> } | null = null;
+    let previewServer: { close(): Promise<void> } | null = null;
+
+    try {
+      const { build, createServer, preview } = await import('vite');
+
+      // 1. Default /boxing-mate/ production build
+      vi.stubEnv('VITE_BASE_PATH', '');
+      await build({
+        root: repoRoot,
+        configFile: path.join(repoRoot, 'vite.config.ts'),
+        logLevel: 'silent',
+        build: {
+          outDir: tempBuildOut,
+          emptyOutDir: true,
+        },
+      });
+
+      const builtHtml = await fs.readFile(
+        path.join(tempBuildOut, 'index.html'),
+        'utf8',
+      );
+      expect(builtHtml).toContain('href="/boxing-mate/manifest.webmanifest"');
+      expect(builtHtml).toContain('href="/boxing-mate/icon.svg"');
+      expect(builtHtml).toMatch(/src="\/boxing-mate\/assets\/index-[^"]+\.js"/);
+      expect(builtHtml).toMatch(/href="\/boxing-mate\/assets\/index-[^"]+\.css"/);
+      expect(builtHtml).not.toMatch(/\s(?:src|href)="\/(?:assets|manifest\.webmanifest|icon\.svg)/);
+
+      const builtManifest = JSON.parse(
+        await fs.readFile(path.join(tempBuildOut, 'manifest.webmanifest'), 'utf8'),
+      ) as {
+        start_url: string;
+        scope: string;
+        icons: Array<{ src: string }>;
+      };
+      expect(builtManifest.start_url).toBe('./');
+      expect(builtManifest.scope).toBe('./');
+      expect(builtManifest.icons.every((icon) => icon.src === 'icon.svg')).toBe(
+        true,
+      );
+      const prefixedManifestUrl = 'https://macmini.ts.net/boxing-mate/manifest.webmanifest';
+      expect(new URL(builtManifest.start_url, prefixedManifestUrl).pathname).toBe(
+        '/boxing-mate/',
+      );
+      expect(new URL(builtManifest.scope, prefixedManifestUrl).pathname).toBe(
+        '/boxing-mate/',
+      );
+      expect(new URL(builtManifest.icons[0].src, prefixedManifestUrl).pathname).toBe(
+        '/boxing-mate/icon.svg',
+      );
+
+      // Serve default built bundle through Node server
+      prodServer = createBoxingMateServer({
+        config: {
+          host: '127.0.0.1',
+          port: 0,
+          distDir: tempBuildOut,
+          llmProvider: 'none',
+          ttsProvider: 'none',
+        },
+      });
+      await new Promise<void>((resolve) => {
+        prodServer!.listen(0, '127.0.0.1', () => resolve());
+      });
+      const prodAddr = prodServer.address() as AddressInfo;
+      const prodBaseUrl = `http://127.0.0.1:${prodAddr.port}`;
+
+      const jsMatch = /src="\/boxing-mate\/(assets\/[^"]+\.js)"/.exec(builtHtml);
+      expect(jsMatch).not.toBeNull();
+      const strippedJsAssetPath = `/${jsMatch![1]}`;
+      const prefixedJsAssetPath = `/boxing-mate${strippedJsAssetPath}`;
+      const builtJs = await fs.readFile(
+        path.join(tempBuildOut, jsMatch![1]),
+        'utf8',
+      );
+      expect(/["'`]\/boxing-mate\/["'`]/.test(builtJs)).toBe(true);
+      expect(/["'`]api\/health["'`]/.test(builtJs)).toBe(true);
+      expect(/["'`]api\/summary["'`]/.test(builtJs)).toBe(true);
+      expect(/["'`]api\/tts["'`]/.test(builtJs)).toBe(true);
+
+      expect((await fetch(`${prodBaseUrl}/boxing-mate/`)).status).toBe(200);
+      expect((await fetch(`${prodBaseUrl}/`)).status).toBe(200);
+      const assetRes = await fetch(`${prodBaseUrl}${prefixedJsAssetPath}`);
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.headers.get('content-type')).toContain(
+        'application/javascript',
+      );
+      expect(
+        (await fetch(`${prodBaseUrl}/boxing-mate/manifest.webmanifest`)).status,
+      ).toBe(200);
+
+      // 2. Root-mounted VITE_BASE_PATH=/ build & manifest resolution
+      vi.stubEnv('VITE_BASE_PATH', '/');
+      await build({
+        root: repoRoot,
+        configFile: path.join(repoRoot, 'vite.config.ts'),
+        logLevel: 'silent',
+        build: {
+          outDir: rootBuildOut,
+          emptyOutDir: true,
+        },
+      });
+
+      const rootHtml = await fs.readFile(
+        path.join(rootBuildOut, 'index.html'),
+        'utf8',
+      );
+      expect(rootHtml).toContain('href="/manifest.webmanifest"');
+      expect(rootHtml).toContain('href="/icon.svg"');
+      expect(rootHtml).toMatch(/src="\/assets\/index-[^"]+\.js"/);
+      expect(rootHtml).not.toContain('/boxing-mate/');
+
+      const rootManifest = JSON.parse(
+        await fs.readFile(path.join(rootBuildOut, 'manifest.webmanifest'), 'utf8'),
+      ) as {
+        start_url: string;
+        scope: string;
+        icons: Array<{ src: string }>;
+      };
+      const rootManifestUrl = 'https://macmini.ts.net/manifest.webmanifest';
+      expect(new URL(rootManifest.start_url, rootManifestUrl).pathname).toBe('/');
+      expect(new URL(rootManifest.scope, rootManifestUrl).pathname).toBe('/');
+      expect(new URL(rootManifest.icons[0].src, rootManifestUrl).pathname).toBe(
+        '/icon.svg',
+      );
+
+      rootProdServer = createBoxingMateServer({
+        config: {
+          host: '127.0.0.1',
+          port: 0,
+          basePath: '',
+          distDir: rootBuildOut,
+          llmProvider: 'none',
+          ttsProvider: 'none',
+        },
+      });
+      await new Promise<void>((resolve) => {
+        rootProdServer!.listen(0, '127.0.0.1', () => resolve());
+      });
+      const rootProdPort = (rootProdServer.address() as AddressInfo).port;
+      expect((await fetch(`http://127.0.0.1:${rootProdPort}/`)).status).toBe(200);
+      expect(
+        (await fetch(`http://127.0.0.1:${rootProdPort}/manifest.webmanifest`))
+          .status,
+      ).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${rootProdPort}/icon.svg`)).status).toBe(
+        200,
+      );
+
+      // 3. Real Vite Dev & Preview servers behind Tailscale --set-path /boxing-mate (stripped & prefixed)
+      apiBackend = createBoxingMateServer({
+        config: {
+          host: '127.0.0.1',
+          port: 0,
+          llmProvider: 'none',
+          ttsProvider: 'none',
+        },
+      });
+      await new Promise<void>((resolve) => {
+        apiBackend!.listen(0, '127.0.0.1', () => resolve());
+      });
+      const apiBackendPort = (apiBackend.address() as AddressInfo).port;
+
+      vi.stubEnv('VITE_BASE_PATH', '');
+      vi.stubEnv('VITE_API_PROXY_TARGET', `http://127.0.0.1:${apiBackendPort}`);
+
+      // 3a. Vite Dev server (`createServer`)
+      const createdDev = await createServer({
+        root: repoRoot,
+        configFile: path.join(repoRoot, 'vite.config.ts'),
+        logLevel: 'silent',
+        server: {
+          host: '127.0.0.1',
+          port: 0,
+          strictPort: false,
+        },
+      });
+      devServer = createdDev;
+      await createdDev.listen();
+      const devAddr = createdDev.httpServer?.address() as AddressInfo;
+      const devUrl = `http://127.0.0.1:${devAddr.port}`;
+
+      for (const route of [
+        '/',
+        '/?foo=1',
+        '/boxing-mate',
+        '/boxing-mate?foo=1',
+        '/boxing-mate/',
+      ]) {
+        const res = await fetch(`${devUrl}${route}`, { redirect: 'manual' });
+        expect(res.status).toBe(200);
+        expect(res.headers.get('location')).toBeNull();
+        expect(await res.text()).toContain('Boxing Mate');
+      }
+      for (const assetPath of [
+        '/@vite/client',
+        '/boxing-mate/@vite/client',
+        '/src/main.tsx',
+        '/boxing-mate/src/main.tsx',
+        '/manifest.webmanifest',
+        '/boxing-mate/manifest.webmanifest',
+        '/icon.svg',
+        '/boxing-mate/icon.svg',
+      ]) {
+        const res = await fetch(`${devUrl}${assetPath}`, { redirect: 'manual' });
+        expect(res.status).toBe(200);
+      }
+      for (const apiRoute of ['/api/health', '/boxing-mate/api/health']) {
+        const res = await fetch(`${devUrl}${apiRoute}`, { redirect: 'manual' });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({
+          ok: true,
+          port: apiBackendPort,
+          basePath: '/boxing-mate',
+        });
+      }
+
+      // 3b. Vite Preview server (`preview`)
+      const createdPreview = await preview({
+        root: repoRoot,
+        configFile: path.join(repoRoot, 'vite.config.ts'),
+        logLevel: 'silent',
+        build: {
+          outDir: tempBuildOut,
+        },
+        preview: {
+          host: '127.0.0.1',
+          port: 0,
+          strictPort: false,
+        },
+      });
+      previewServer = createdPreview;
+      const previewAddr = createdPreview.httpServer.address() as AddressInfo;
+      const previewUrl = `http://127.0.0.1:${previewAddr.port}`;
+
+      for (const route of [
+        '/',
+        '/?foo=1',
+        '/boxing-mate',
+        '/boxing-mate?foo=1',
+        '/boxing-mate/',
+      ]) {
+        const res = await fetch(`${previewUrl}${route}`, { redirect: 'manual' });
+        expect(res.status).toBe(200);
+        expect(res.headers.get('location')).toBeNull();
+        expect(await res.text()).toContain('/boxing-mate/assets/');
+      }
+      for (const assetPath of [
+        strippedJsAssetPath,
+        prefixedJsAssetPath,
+        '/manifest.webmanifest',
+        '/boxing-mate/manifest.webmanifest',
+        '/icon.svg',
+        '/boxing-mate/icon.svg',
+      ]) {
+        const res = await fetch(`${previewUrl}${assetPath}`, {
+          redirect: 'manual',
+        });
+        expect(res.status).toBe(200);
+      }
+      for (const apiRoute of ['/api/health', '/boxing-mate/api/health']) {
+        const res = await fetch(`${previewUrl}${apiRoute}`, {
+          redirect: 'manual',
+        });
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({
+          ok: true,
+          port: apiBackendPort,
+          basePath: '/boxing-mate',
+        });
+      }
+    } finally {
+      if (devServer) {
+        await devServer.close();
+      }
+      if (previewServer) {
+        await previewServer.close();
+      }
+      if (apiBackend) {
+        await new Promise<void>((resolve) => apiBackend!.close(() => resolve()));
+      }
+      if (rootProdServer) {
+        await new Promise<void>((resolve) =>
+          rootProdServer!.close(() => resolve()),
+        );
+      }
+      if (prodServer) {
+        await new Promise<void>((resolve) => prodServer!.close(() => resolve()));
+      }
+      await fs.rm(tempBuildOut, { recursive: true, force: true });
+      await fs.rm(rootBuildOut, { recursive: true, force: true });
+    }
   });
 });
 

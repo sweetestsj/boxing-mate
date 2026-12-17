@@ -19,7 +19,7 @@ server.listen(config.port, config.host, () => {
       : config.port;
 
   console.log(
-    `[boxing-mate] listening on http://${config.host}:${activePort} (llm=${llmStatus.provider}:${llmStatus.configured}, tts=${ttsStatus.provider}:${ttsStatus.configured})`,
+    `[boxing-mate] listening on http://${config.host}:${activePort}${config.basePath}/ (llm=${llmStatus.provider}:${llmStatus.configured}, tts=${ttsStatus.provider}:${ttsStatus.configured})`,
   );
 });
 

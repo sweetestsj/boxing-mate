@@ -1,3 +1,4 @@
+import { resolveAppPath } from '../core/apiPath';
 import { sanitizeCustomVoiceEndpoint } from '../core/settings';
 import type {
   FetchLike,
@@ -89,7 +90,7 @@ function hasAudioContextSupport(
 }
 
 /**
- * Browser `VoiceAdapter` combining HTTP TTS (`/api/tts` or custom endpoint) + Web Audio API
+ * Browser `VoiceAdapter` combining HTTP TTS (defaulting to base-aware `/boxing-mate/api/tts` or custom endpoint) + Web Audio API
  * buffer playback with automatic fallback to `WebSpeechVoiceAdapter` and generation-guarded `stop()`.
  */
 export class HybridVoiceAdapter implements VoiceAdapter {
@@ -114,7 +115,8 @@ export class HybridVoiceAdapter implements VoiceAdapter {
   constructor(options?: HybridVoiceAdapterOptions) {
     this.backend = options?.backend ?? 'auto';
     this.defaultEndpoint = sanitizeCustomVoiceEndpoint(
-      options?.endpoint ?? '/api/tts',
+      options?.endpoint ??
+        resolveAppPath('api/tts', import.meta.env?.BASE_URL),
     );
     this.customEndpoint = sanitizeCustomVoiceEndpoint(
       options?.customEndpoint ?? '',

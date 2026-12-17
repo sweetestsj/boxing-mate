@@ -5,6 +5,7 @@ import type { VoicePersonaId } from '../src/core/types.js';
 export const CANONICAL_PORT = 5852;
 export const DEV_API_PORT = 5853;
 export const DEFAULT_HOST = '127.0.0.1';
+export const DEFAULT_BASE_PATH = '/boxing-mate';
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 export const DEFAULT_LLM_TIMEOUT_MS = 8000;
@@ -52,6 +53,7 @@ export type ActiveTtsProvider = 'elevenlabs' | 'openai' | 'local' | 'none';
 export interface ServerConfig {
   host: string;
   port: number;
+  basePath: string;
   distDir: string;
   llmProvider: LlmProviderMode;
   geminiApiKey: string;
@@ -278,6 +280,58 @@ export function sanitizeLocalTtsUrl(raw: unknown): string {
   }
 }
 
+const MAX_BASE_PATH_LENGTH = 256;
+const SAFE_BASE_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+
+/**
+ * Normalizes `BASE_PATH` with a leading slash and no trailing slash (`'/boxing-mate'`),
+ * or `''` when explicitly set to `'/'`. Rejects `:`, `%`, control chars, `.`/`..`, `\\`, and `//`.
+ */
+export function normalizeServerBasePath(raw: unknown): string {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) {
+    return DEFAULT_BASE_PATH;
+  }
+
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return DEFAULT_BASE_PATH;
+  }
+  if (trimmed === '/') {
+    return '';
+  }
+  if (
+    trimmed.length > MAX_BASE_PATH_LENGTH ||
+    /\s/.test(trimmed) ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':') ||
+    trimmed.includes('%') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('//')
+  ) {
+    return DEFAULT_BASE_PATH;
+  }
+
+  const stripped = trimmed.replace(/^\/|\/$/g, '');
+  if (stripped === '') {
+    return '';
+  }
+
+  const segments = stripped.split('/');
+  for (const segment of segments) {
+    if (
+      segment === '' ||
+      segment === '.' ||
+      segment === '..' ||
+      !SAFE_BASE_SEGMENT_RE.test(segment)
+    ) {
+      return DEFAULT_BASE_PATH;
+    }
+  }
+
+  return `/${stripped}`;
+}
+
 function parsePort(raw: string | undefined): number | null {
   if (!raw || raw.trim() === '') {
     return null;
@@ -402,6 +456,7 @@ export function createDefaultServerConfig(
   return {
     host: DEFAULT_HOST,
     port: CANONICAL_PORT,
+    basePath: DEFAULT_BASE_PATH,
     distDir: path.resolve(cwd, 'dist'),
     llmProvider: 'auto',
     geminiApiKey: '',
@@ -475,6 +530,12 @@ export function loadServerConfig(
     effectiveEnv.HOST?.trim() ||
     DEFAULT_HOST;
 
+  const rawBasePath =
+    effectiveEnv.BASE_PATH !== undefined && effectiveEnv.BASE_PATH.trim() !== ''
+      ? effectiveEnv.BASE_PATH
+      : effectiveEnv.BOXING_MATE_BASE_PATH;
+  const basePath = normalizeServerBasePath(rawBasePath);
+
   const distDirRaw = effectiveEnv.BOXING_MATE_DIST_DIR?.trim();
   const distDir = distDirRaw
     ? path.resolve(cwd, distDirRaw)
@@ -483,6 +544,7 @@ export function loadServerConfig(
   return {
     host,
     port: resolvedPort,
+    basePath,
     distDir,
     llmProvider: parseLlmProviderMode(effectiveEnv.LLM_PROVIDER),
     geminiApiKey: (effectiveEnv.GEMINI_API_KEY ?? '').trim(),
