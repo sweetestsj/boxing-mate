@@ -30,6 +30,7 @@ function createStubCanvas2dContext(): CanvasRenderingContext2D {
 describe('Boxing Mate Vertical Slice Integration', () => {
   beforeEach(() => {
     localStorage.clear();
+    vi.stubEnv('BASE_URL', '/boxing-mate/');
     vi.useFakeTimers();
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
       () => createStubCanvas2dContext(),
@@ -40,6 +41,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it('runs complete Demo Mode vertical slice using real core engine, unlocks audio/speech on Start Round, pauses/resumes, ends round, renders SummaryModal, and resets on Next Round', async () => {
@@ -429,15 +431,16 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(urlRevokeSpy).toHaveBeenCalledWith('blob:late-recording');
   });
 
-  it('defaults summaryAdapter to POST /api/summary and renders LLM cornerman summary when backend responds', async () => {
+  it('defaults summaryAdapter to POST /boxing-mate/api/summary and renders LLM cornerman summary when backend responds', async () => {
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/api/health') {
+      if (input === '/boxing-mate/api/health') {
         return {
           ok: true,
           status: 200,
           json: async () => ({
             ok: true,
             port: 5852,
+            basePath: '/boxing-mate',
             llm: { configured: true, provider: 'gemini' },
             tts: { configured: true, provider: 'local' },
           }),
@@ -479,7 +482,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     });
 
     const summaryCalls = fetchMock.mock.calls.filter(
-      (call) => call[0] === '/api/summary',
+      (call) => call[0] === '/boxing-mate/api/summary',
     );
     expect(summaryCalls).toHaveLength(1);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -495,7 +498,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('always posts round summaries to /api/summary even when customVoiceEndpoint is configured in settings', async () => {
+  it('always posts round summaries to /boxing-mate/api/summary even when customVoiceEndpoint is configured in settings', async () => {
     localStorage.setItem(
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
@@ -509,7 +512,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     );
 
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/api/health') {
+      if (input === '/boxing-mate/api/health') {
         return { ok: false, status: 503, json: async () => ({}) };
       }
       return {
@@ -538,10 +541,10 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     });
 
     const postCalls = fetchMock.mock.calls.filter(
-      (call) => call[0] !== '/api/health',
+      (call) => call[0] !== '/boxing-mate/api/health',
     );
     expect(postCalls).toHaveLength(1);
-    expect(postCalls[0][0]).toBe('/api/summary');
+    expect(postCalls[0][0]).toBe('/boxing-mate/api/summary');
     expect(postCalls[0][0]).not.toBe('https://tts.example.com/speak');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
@@ -616,10 +619,10 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(spokenCalls[0].text.toLowerCase()).toContain('cooking');
   });
 
-  it('routes Auto + Custom Voice persona to Custom TTS Endpoint and hides endpoint input in Browser Only mode', async () => {
+  it('routes Auto default persona to /boxing-mate/api/tts, Auto + Custom Voice persona to Custom TTS Endpoint, and hides endpoint input in Browser Only mode', async () => {
     const ttsCalls: string[] = [];
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/api/health') {
+      if (input === '/boxing-mate/api/health') {
         return { ok: false, status: 503, json: async () => ({}) };
       }
       ttsCalls.push(input);
@@ -633,11 +636,17 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    // Default Auto + Championship Hype hides Custom TTS Endpoint
+    // Default Auto + Championship Hype hides Custom TTS Endpoint and routes Test Voice to /boxing-mate/api/tts
     expect(screen.getByLabelText('Voice Engine Override')).toHaveValue('auto');
     expect(
       screen.queryByLabelText('Custom TTS Endpoint'),
     ).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(ttsCalls).toEqual(['/boxing-mate/api/tts']);
 
     // Selecting Custom Voice while in Auto reveals Advanced Audio + Custom TTS Endpoint and routes Test Voice there
     fireEvent.change(screen.getByLabelText('Voice Coach'), {
@@ -652,7 +661,10 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
+    expect(ttsCalls).toEqual([
+      '/boxing-mate/api/tts',
+      'https://my-tts.example.com/speak',
+    ]);
 
     // Switching Voice Engine Override to Browser Only hides Custom TTS Endpoint even with Custom Voice selected and skips HTTP
     fireEvent.change(screen.getByLabelText('Voice Engine Override'), {
@@ -669,18 +681,22 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(ttsCalls).toEqual(['https://my-tts.example.com/speak']);
+    expect(ttsCalls).toEqual([
+      '/boxing-mate/api/tts',
+      'https://my-tts.example.com/speak',
+    ]);
   });
 
   it('supports custom Min/Sec round timer selection, clamps into 0:10..10:00, lists all 7 personas, and reflects ElevenLabs/OpenAI HD voice status', async () => {
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/api/health') {
+      if (input === '/boxing-mate/api/health') {
         return {
           ok: true,
           status: 200,
           json: async () => ({
             ok: true,
             port: 5852,
+            basePath: '/boxing-mate',
             llm: { configured: true, provider: 'openai' },
             tts: { configured: true, provider: 'elevenlabs' },
           }),
@@ -770,5 +786,44 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     const scorecard = screen.getByLabelText('Round scorecard');
     expect(scorecard).toHaveTextContent('Footwork');
     expect(scorecard).toHaveTextContent('Feet out of frame');
+  });
+
+  it('resolves /api/health and /api/summary cleanly when BASE_URL is "/"', async () => {
+    vi.stubEnv('BASE_URL', '/');
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/api/health') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            port: 5852,
+            basePath: '',
+            llm: { configured: true, provider: 'openai' },
+            tts: { configured: false, provider: 'none' },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          headline: 'Root Mounted Summary',
+          spokenText: 'Clean round at root base path.',
+          strengths: ['Sharp jab'],
+          improvements: ['Keep chin tucked'],
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(fetchMock).toHaveBeenCalledWith('/api/health', expect.any(Object));
+    expect(screen.getByLabelText('Voice quality status')).toHaveTextContent(
+      'Round Breakdown: AI Cornerman (OpenAI)',
+    );
   });
 });

@@ -27,6 +27,7 @@ import {
 } from '../src/core/types.js';
 import {
   createDefaultServerConfig,
+  normalizeServerBasePath,
   resolveLlmStatus,
   resolveTtsStatus,
   type ServerConfig,
@@ -1186,13 +1187,38 @@ async function handleStaticRequest(
   );
 }
 
+export function stripServerBasePath(
+  pathname: string,
+  basePath: string,
+): string {
+  if (basePath === '') {
+    return pathname;
+  }
+  if (pathname === basePath) {
+    return '/';
+  }
+  if (pathname.startsWith(`${basePath}/`)) {
+    return pathname.slice(basePath.length);
+  }
+  return pathname;
+}
+
 export function createBoxingMateServer(
   options?: BoxingMateServerOptions,
 ): http.Server {
   const defaults = createDefaultServerConfig();
+  const rawBasePath = options?.config?.basePath;
+  const basePath =
+    rawBasePath === ''
+      ? ''
+      : rawBasePath !== undefined
+        ? normalizeServerBasePath(rawBasePath)
+        : defaults.basePath;
+
   const config: ServerConfig = {
     ...defaults,
     ...options?.config,
+    basePath,
   };
 
   const generateSummary: ServerSummaryGenerator =
@@ -1213,6 +1239,18 @@ export function createBoxingMateServer(
         sendJson(res, 400, { error: 'Bad Request' });
         return;
       }
+
+      const rawPath = extractRawRequestPath(rawUrl);
+      const rawTokenError = hasUnsafePathTokens(rawPath);
+      if (rawTokenError === 'nul') {
+        sendJson(res, 400, { error: 'Bad Request' });
+        return;
+      }
+      if (rawTokenError === 'traversal') {
+        sendJson(res, 403, { error: 'Forbidden' });
+        return;
+      }
+
       let parsedUrl: URL;
       try {
         parsedUrl = new URL(rawUrl, 'http://127.0.0.1');
@@ -1225,7 +1263,33 @@ export function createBoxingMateServer(
         return;
       }
 
-      const { pathname } = parsedUrl;
+      let decodedRawPathname: string;
+      try {
+        decodedRawPathname = decodeURIComponent(parsedUrl.pathname);
+      } catch {
+        sendJson(res, 400, { error: 'Bad Request' });
+        return;
+      }
+      const decodedTokenError = hasUnsafePathTokens(decodedRawPathname);
+      if (decodedTokenError === 'nul') {
+        sendJson(res, 400, { error: 'Bad Request' });
+        return;
+      }
+      if (decodedTokenError === 'traversal') {
+        sendJson(res, 403, { error: 'Forbidden' });
+        return;
+      }
+
+      const pathname = stripServerBasePath(parsedUrl.pathname, config.basePath);
+      const decodedPathname = stripServerBasePath(
+        decodedRawPathname,
+        config.basePath,
+      );
+      if (pathname.startsWith('//') || decodedPathname.startsWith('//')) {
+        sendJson(res, 400, { error: 'Bad Request' });
+        return;
+      }
+
       const method = req.method ?? 'GET';
 
       if (pathname === '/api/health') {
@@ -1249,6 +1313,7 @@ export function createBoxingMateServer(
           {
             ok: true,
             port: activePort,
+            basePath: config.basePath,
             llm: resolveLlmStatus(config),
             tts: resolveTtsStatus(config),
           },

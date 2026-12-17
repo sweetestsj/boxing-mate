@@ -2,8 +2,8 @@
   "name": "Boxing Mate",
   "short_name": "Boxing Mate",
   "description": "Real-time on-device voice boxing coach PWA with live pose tracking and cornerman feedback.",
-  "start_url": "/",
-  "scope": "/",
+  "start_url": "/boxing-mate/",
+  "scope": "/boxing-mate/",
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#0b0d10",
@@ -11,13 +11,13 @@
   "categories": ["fitness", "sports"],
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "/boxing-mate/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
     },
     {
-      "src": "/icon.svg",
+      "src": "/boxing-mate/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "maskable"

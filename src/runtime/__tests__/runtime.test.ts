@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BoxingAnalyzer } from '../../core/analyzer';
 import { POSE_LANDMARK } from '../../core/types';
 import { DemoPoseGenerator, renderDemoBoxerScene } from '../demoPoseGenerator';
@@ -27,6 +27,7 @@ import {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 describe('WebAudioBell', () => {
@@ -747,6 +748,10 @@ describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
 });
 
 describe('HybridVoiceAdapter', () => {
+  beforeEach(() => {
+    vi.stubEnv('BASE_URL', '/boxing-mate/');
+  });
+
   function createFakeAudioContext(options?: {
     decodeFn?: (buf: ArrayBuffer) => Promise<unknown>;
   }) {
@@ -837,7 +842,7 @@ describe('HybridVoiceAdapter', () => {
     };
   }
 
-  it('unlocks both Web Audio and fallback speech synchronously and plays /api/tts audio in auto mode', async () => {
+  it('unlocks both Web Audio and fallback speech synchronously and plays /boxing-mate/api/tts audio in auto mode', async () => {
     const audioRig = createFakeAudioContext();
     const fallbackRig = createFakeFallbackVoice();
     const fetchCalls: Array<{ url: string; body?: string }> = [];
@@ -874,7 +879,7 @@ describe('HybridVoiceAdapter', () => {
       expect(audioRig.sources).toHaveLength(2);
     });
     expect(fetchCalls).toHaveLength(1);
-    expect(fetchCalls[0].url).toBe('/api/tts');
+    expect(fetchCalls[0].url).toBe('/boxing-mate/api/tts');
     expect(JSON.parse(fetchCalls[0].body ?? '{}')).toMatchObject({
       text: 'Snap that jab!',
       persona: 'old_school_cornerman',
@@ -976,7 +981,7 @@ describe('HybridVoiceAdapter', () => {
     expect(fetchUrls).toEqual([]);
     expect(fallbackRig.calls).toEqual(['Browser only cue']);
 
-    // Auto mode routes persona === 'custom' to customEndpoint when valid, and default personas to /api/tts
+    // Auto mode routes persona === 'custom' to customEndpoint when valid, and default personas to /boxing-mate/api/tts
     const autoWithCustom = new HybridVoiceAdapter({
       backend: 'auto',
       customEndpoint: 'https://auto-custom.example.com/tts',
@@ -1002,11 +1007,11 @@ describe('HybridVoiceAdapter', () => {
     audioRig.sources[1].onended?.();
     await pAutoCustom;
     expect(fetchUrls).toEqual([
-      '/api/tts',
+      '/boxing-mate/api/tts',
       'https://auto-custom.example.com/tts',
     ]);
 
-    // Custom mode posts to customEndpoint (never /api/tts) for any persona
+    // Custom mode posts to customEndpoint (never /boxing-mate/api/tts) for any persona
     fetchUrls.length = 0;
     const customMode = new HybridVoiceAdapter({
       backend: 'custom',
@@ -1024,6 +1029,44 @@ describe('HybridVoiceAdapter', () => {
     audioRig.sources[2].onended?.();
     await p;
     expect(fetchUrls).toEqual(['https://custom-tts.example.com/v1/speak']);
+
+    // Explicit endpoint override remains injectable for tests or custom base paths
+    fetchUrls.length = 0;
+    const overriddenEndpoint = new HybridVoiceAdapter({
+      backend: 'auto',
+      endpoint: '/custom-prefix/api/tts',
+      fetch: fakeFetch,
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+    const pOverride = overriddenEndpoint.speak('Override endpoint test', {
+      persona: 'default_male',
+    });
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(4);
+    });
+    audioRig.sources[3].onended?.();
+    await pOverride;
+    expect(fetchUrls).toEqual(['/custom-prefix/api/tts']);
+
+    // Root BASE_URL='/' resolves default endpoint to /api/tts
+    fetchUrls.length = 0;
+    vi.stubEnv('BASE_URL', '/');
+    const rootBaseAdapter = new HybridVoiceAdapter({
+      backend: 'auto',
+      fetch: fakeFetch,
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+    const pRootBase = rootBaseAdapter.speak('Root base test', {
+      persona: 'default_male',
+    });
+    await vi.waitFor(() => {
+      expect(audioRig.sources).toHaveLength(5);
+    });
+    audioRig.sources[4].onended?.();
+    await pRootBase;
+    expect(fetchUrls).toEqual(['/api/tts']);
   });
 
   it('guards against stop() and interrupt races across fetch, decodeAudioData, and active source playback', async () => {

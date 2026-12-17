@@ -42,16 +42,16 @@ Round Ended (timer 0:00 or early End Round)
 
 - Executes once when a round transitions to `'ended'`, immediately silencing any in-flight mid-round cue without auto-speaking the summary (saving TTS capacity for live mid-round coaching).
 - Consumes accumulated `RoundTelemetry` and returns a concise, glanceable `CornermanSummary`: crisp 1-line `headline` (`<= 10` words), 1–2 short `strengths` (`<= 14` words each), 1–2 specific `improvements` (`<= 16` words each), a `<= 30`-word `spokenText` schema field, and a structured `RoundScorecard`.
-- `App.tsx` defaults `summaryAdapter` to `HttpLlmSummaryAdapter({ endpoint: '/api/summary' })` (keeping `summaryAdapter` injectable for tests). `HttpLlmSummaryAdapter` validates remote LLM payloads strictly, keeps telemetry metrics authoritative on the scorecard, and falls back seamlessly to `DeterministicSummaryAdapter` when offline, unconfigured, timed out, or malformed.
+- `App.tsx` defaults `summaryAdapter` to `HttpLlmSummaryAdapter({ endpoint: resolveAppPath('api/summary', import.meta.env.BASE_URL) })` (`/boxing-mate/api/summary` by default, keeping `summaryAdapter` injectable for tests). `HttpLlmSummaryAdapter` validates remote LLM payloads strictly, keeps telemetry metrics authoritative on the scorecard, and falls back seamlessly to `DeterministicSummaryAdapter` when offline, unconfigured, timed out, or malformed.
 
 ## Module Boundaries (`core` / `runtime` / `components` / `server`)
 
 | Directory | Responsibility | Purity & Environment Rules |
 | --- | --- | --- |
-| `src/core/` | Domain types, settings migration, round timer, heuristics analyzer, cue scheduler, voice personas/HTTP TTS, summary adapters | **Pure TypeScript only.** Zero imports from `react`, `window`, `document`, MediaPipe runtime, or DOM APIs. Uses `.js` relative import extensions so both Vite (`bundler`) and Node (`NodeNext`) compile cleanly. Verified under Vitest `--environment node`. |
+| `src/core/` | Domain types, settings migration, base-aware API path resolution, round timer, heuristics analyzer, cue scheduler, voice personas/HTTP TTS, summary adapters | **Pure TypeScript only.** Zero imports from `react`, `window`, `document`, MediaPipe runtime, or DOM APIs. Uses `.js` relative import extensions so both Vite (`bundler`) and Node (`NodeNext`) compile cleanly. Verified under Vitest `--environment node`. |
 | `src/runtime/` | Browser I/O adapters: camera & MediaPipe `PoseLandmarker`, `DemoPoseGenerator`, `WebSpeechVoiceAdapter`, `WebAudioBell`, `WakeLockManager`, `RoundRecorder` | Encapsulates browser APIs, gesture audio/speech unlocks, ObjectURL lifecycles, and safe feature-detection fallbacks. |
 | `src/components/` & `src/App.tsx` | Mobile portrait UI (`CameraStage`, `SummaryModal`), hand-wrap-friendly controls, HUD, rAF orchestration | Thin presentation layer wiring `src/runtime/` streams into `src/core/` state with full unmount cleanup. |
-| `server/` | Zero-dependency Node HTTP server (`config.ts`, `llmSummary.ts`, `app.ts`, `index.ts`) | **Node ESM (`NodeNext`) only, zero npm runtime dependencies.** Compiles with shared `src/core/` via `tsconfig.server.json` to `dist-server/`. Never imports browser/DOM modules. |
+| `server/` | Zero-dependency Node HTTP server (`config.ts`, `llmSummary.ts`, `tts.ts`, `app.ts`, `index.ts`) | **Node ESM (`NodeNext`) only, zero npm runtime dependencies.** Compiles with shared `src/core/` via `tsconfig.server.json` to `dist-server/`. Never imports browser/DOM modules. |
 
 ## Core Modules (`src/core/`)
 
@@ -99,11 +99,14 @@ Round Ended (timer 0:00 or early End Round)
 - `migrateSettings(raw: unknown): UserSettings` safely validates/clamps `roundDurationSeconds` to integer `10..600` (rejecting `NaN`/`Infinity`/non-numeric back to `180`, while preserving legacy v0 `durationMinutes` `1|2|3` migration), handles `null`/`undefined`, invalid types, `voiceBackend`, prototype-pollution payloads, Proxy traps, and sanitizes `customVoiceEndpoint`.
 - `loadSettings(storage?)` and `saveSettings(settings, storage?)` accept a minimal `StorageLike` interface decoupled from DOM `window`.
 
+### `src/core/apiPath.ts`
+- Pure, DOM/Vite-free helper exporting `DEFAULT_APP_BASE_URL` (`'/boxing-mate/'`), `normalizeBaseUrl(baseUrl?)`, and `resolveAppPath(relativePath, baseUrl = '/boxing-mate/')`: normalizes leading/trailing slashes (`resolveAppPath('api/summary', '/boxing-mate/') === '/boxing-mate/api/summary'`, `resolveAppPath('/api/tts', '/') === '/api/tts'`) while rejecting unsafe schemes, `//`, control characters, and `..` traversal tokens.
+
 ## Browser Runtime (`src/runtime/`)
 
 - `src/runtime/webAudioBell.ts`: `WebAudioBell` synthesizes countdown beeps, harmonic ring bells (`ringRoundStart`, `ringRoundEnd`), and the 10-second wooden clapper (`playTenSecondClapper`), with synchronous user-gesture unlock and safe no-op fallback if `AudioContext` is absent.
 - `src/runtime/webSpeechVoice.ts`: `WebSpeechVoiceAdapter` wraps `window.speechSynthesis` behind `VoiceAdapter`, exports `selectVoiceForPersona` ranking `Natural`/`Neural`/`Google`/`Enhanced`/`Premium`/`Siri` voices ahead of robotic defaults while matching persona gender hints and pitch/rate tuning across all 7 personas, and unlocks speech synchronously inside the Start Round tap.
-- `src/runtime/hybridVoice.ts`: `HybridVoiceAdapter` bridges `HttpTtsVoiceAdapter` (`/api/tts` in `'auto'`, or `customVoiceEndpoint` when `'custom'` backend or `'auto'` + `'custom'` persona) -> Web Audio API (`AudioContext.decodeAudioData` + `AudioBufferSourceNode`) with synchronous dual gesture `unlock()`, monotonic `playbackGeneration` cancellation across `fetch`/`decodeAudioData`/active playback, automatic fallback to `WebSpeechVoiceAdapter` (`503`/network/timeout/decode error or `'browser'` mode), and `dispose()` cleanup.
+- `src/runtime/hybridVoice.ts`: `HybridVoiceAdapter` bridges `HttpTtsVoiceAdapter` (defaulting to base-aware `/boxing-mate/api/tts` via `resolveAppPath('api/tts', import.meta.env.BASE_URL)` in `'auto'`, or `customVoiceEndpoint` when `'custom'` backend or `'auto'` + `'custom'` persona, while keeping `endpoint` injectable for tests) -> Web Audio API (`AudioContext.decodeAudioData` + `AudioBufferSourceNode`) with synchronous dual gesture `unlock()`, monotonic `playbackGeneration` cancellation across `fetch`/`decodeAudioData`/active playback, automatic fallback to `WebSpeechVoiceAdapter` (`503`/network/timeout/decode error or `'browser'` mode), and `dispose()` cleanup.
 - `src/runtime/wakeLock.ts`: `WakeLockManager` acquires `'screen'` wake locks during active rounds with `requestEpoch` isolation (releasing stale/superseded sentinels immediately), automatically re-acquires on `visibilitychange`, and cleans up all sentinel/document listeners on `release()`/`dispose()`.
 - `src/runtime/recorder.ts`: `RoundRecorder` wraps `MediaRecorder` with MIME fallback, enforces a bounded stop timeout (`stopTimeoutMs`), settles pending `stop()` calls on `revoke()`/`dispose()`, and guarantees `URL.revokeObjectURL` cleanup.
 - `src/runtime/demoPoseGenerator.ts`: `DemoPoseGenerator` produces deterministic 33-landmark shadowboxing frames (jabs, crosses, head slips, guard drop, bouncing orthodox stance with lateral footwork and a brief crossed-feet window, and inactivity lull) plus `renderDemoBoxerScene` canvas visualization including lower-body legs.
@@ -118,40 +121,50 @@ Round Ended (timer 0:00 or early End Round)
 
 ## PWA Configuration
 
-- `index.html` configures `viewport-fit=cover`, `theme-color` (`#0b0d10`), Apple standalone web app metadata, and links `/manifest.webmanifest` and `/icon.svg`.
-- `public/manifest.webmanifest` sets `display: "standalone"`, `orientation: "portrait"`, and vector SVG icons for `"any"` and `"maskable"` purposes.
+- `index.html` configures `viewport-fit=cover`, `theme-color` (`#0b0d10`), Apple standalone web app metadata, and links `%BASE_URL%manifest.webmanifest` and `%BASE_URL%icon.svg` (emitting `/boxing-mate/manifest.webmanifest`, `/boxing-mate/icon.svg`, and `/boxing-mate/assets/...` in `dist/index.html` under default `base: '/boxing-mate/'`).
+- `public/manifest.webmanifest` sets `"start_url": "/boxing-mate/"`, `"scope": "/boxing-mate/"`, `"display": "standalone"`, `"orientation": "portrait"`, and vector SVG icons (`"src": "/boxing-mate/icon.svg"`) for `"any"` and `"maskable"` purposes.
 
 ## Server & Mac mini Tailscale Deployment (`server/`)
 
-### Canonical Port & Vite Tailscale Proxy (`vite.config.ts`)
+### Canonical Port, Base Path & Vite Tailscale Proxy (`vite.config.ts`)
 - Canonical port **`5852`** is derived deterministically from `1024 + (sha256('boxing-mate').readUInt16BE(0) % 8976)` (with **`5853`** used by the local dev API proxy when `BOXING_MATE_API_DEV=1`).
-- `vite.config.ts` defaults both `server` and `preview` to `127.0.0.1:5852` (`strictPort: true`, `allowedHosts: ['.ts.net']`) and proxies `/api` to `http://127.0.0.1:5853`, while supporting optional `VITE_HOST` and `VITE_API_PROXY_TARGET` environment overrides (used by the Docker Compose `dev` profile: `VITE_HOST=0.0.0.0` and `VITE_API_PROXY_TARGET=http://boxing-mate-api-dev:5853`).
+- `vite.config.ts` exports and sets `base` defaulting to `'/boxing-mate/'` (overrideable via `VITE_BASE_PATH`, normalized with leading and trailing `/`), defaults both `server` and `preview` to `127.0.0.1:5852` (`strictPort: true`, `allowedHosts: ['.ts.net']`), and proxies BOTH `${base}api` (rewriting the base prefix so the API server receives `/api/...`) AND `/api` to `VITE_API_PROXY_TARGET` (`http://127.0.0.1:5853`), while supporting `VITE_HOST` (`0.0.0.0` in Docker Compose `dev` profile).
 
 ### Zero-Dependency Node HTTP Server (`server/`)
 - Compiled cleanly alongside shared `src/core/` via `tsconfig.server.json` (`ES2022` / `NodeNext` strict ESM) into `dist-server/`.
-- **`server/config.ts`**: Minimal, dependency-free `.env` parser (strips optional UTF-8 BOM, ignores comments/blank lines, strips surrounding quotes, skips prototype-unsafe keys, never overwrites existing `process.env`) and typed `ServerConfig` (`host`, `port` validated in `1..65535` falling back to `5852`/`5853`, `distDir`, LLM provider config, and TTS provider config for `auto` (`local` -> `elevenlabs` -> `openai` -> `none`), ElevenLabs voice IDs, OpenAI TTS voices, strictly validated `LOCAL_TTS_URL`, and `ttsTimeoutMs`).
+- **`server/config.ts`**: Minimal, dependency-free `.env` parser (strips optional UTF-8 BOM, ignores comments/blank lines, strips surrounding quotes, skips prototype-unsafe keys, never overwrites existing `process.env`) and typed `ServerConfig` (`host`, `port` validated in `1..65535` falling back to `5852`/`5853`, `basePath` from `BASE_PATH` defaulting to `'/boxing-mate'` with `'/'` -> `''` and rejecting control chars/`..`/`//`, `distDir`, LLM provider config, and TTS provider config for `auto` (`local` -> `elevenlabs` -> `openai` -> `none`), ElevenLabs voice IDs, OpenAI TTS voices, strictly validated `LOCAL_TTS_URL`, and `ttsTimeoutMs`).
 - **`server/llmSummary.ts`**: Calls **Gemini Flash** (`POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` with key in `x-goog-api-key` header — never in query string) or **OpenAI** (`POST https://api.openai.com/v1/chat/completions` with `Authorization: Bearer ...`) using an injectable `fetch` and `AbortController` bounded timeout. Sends enriched telemetry (`rhythmAndCombos`, `paceCurve`, `defenseAndHeadMovement`, `footworkAndStance`, `keyMoments`) alongside anti-cliché coaching rules requiring ultra-concise, scannable feedback (`headline <= 8 words`, 1–2 `strengths <= 12 words` each, 1–2 `improvements <= 14 words` each, `spokenText <= 28 words`), exact counter risks, and concrete numbers without inventing footwork critique when `footworkRating === 'untracked'`. Strictly validates JSON responses (rejects ASCII control characters `[\u0000-\u001F\u007F]`, enforces length bounds and 2-bullet caps), preserves the authoritative scorecard from `DeterministicSummaryAdapter`, and falls back seamlessly to `DeterministicSummaryAdapter` whenever unconfigured, timed out, non-2xx, or malformed.
 - **`server/tts.ts`**: `synthesizeServerSpeech` routes TTS synthesis to **ElevenLabs** (`/v1/text-to-speech/<voiceId>` with `xi-api-key`, curated per-persona voice IDs, and persona `voice_settings`), **OpenAI TTS** (`/v1/audio/speech` with `gpt-4o-mini-tts` persona `instructions` + expressive default voices `ash`/`coral`/`onyx`/`sage`/`fable`/`ballad`/`alloy`), or **Local Mac mini TTS** (`LOCAL_TTS_URL`, e.g., optional Docker Compose `kokoro` profile). Includes bounded `TtsAudioCache` (`MAX_CACHE_ENTRIES = 128`, `MAX_CACHE_BYTES = 16 * 1024 * 1024`) for short cues (`<= 160` chars, bypassing long summaries), `AbortController` bounded timeouts, `MAX_TTS_AUDIO_BYTES = 5 * 1024 * 1024`, voice-ID path-traversal validation, and strict `validateAudioContentType` media-type token checks.
-- **`server/app.ts` & `server/index.ts`**: Exports `createBoxingMateServer(options)` returning an `http.Server`:
-  - Rejects non-origin and protocol-relative `//` request targets (`400`) before URL parsing.
-  - `GET /api/health` -> `{ ok: true, port, llm: { configured, provider }, tts: { configured, provider } }` (never exposes API keys or credentialed URLs).
-  - `POST /api/summary` -> enforces `64 * 1024` byte max body (`413` with safe stream draining for chunked/streaming bodies), rejects invalid JSON/schema/out-of-range telemetry (`roundDurationSeconds` integer `10..600`, optional enriched metrics including footwork/stance fields, `'footwork'` cues/moments, and up to 6 `keyMoments` items) or malformed event items (`400`), remains backwards-compatible when optional telemetry fields are omitted, and returns `200` `CornermanSummary`.
-  - `POST /api/tts` -> enforces `16 * 1024` byte max body (`413`), rejects invalid JSON/control chars/`text > 1200`/invalid `persona` (`400`), returns `503` when unconfigured, `504` on timeout, `502` on upstream failure, or `200` raw audio bytes (`Cache-Control: no-store`, `X-TTS-Provider`, `X-TTS-Cache: HIT | MISS | BYPASS`).
-  - Hardened static serving for `dist/` on `GET`/`HEAD` with strict path-traversal & symlink escape checks (`realpath` containment inside `distRoot`, rejecting NUL bytes, `..`, `%2e%2e`), proper MIME types (`.html`, `.js`, `.css`, `.svg`, `.webmanifest`, `.json`, `.wasm`, etc.), SPA fallback to `index.html` for navigation routes, `404` for unknown `/api/*` routes, and `405` for unsupported methods.
+- **`server/app.ts` & `server/index.ts`**: Exports `createBoxingMateServer(options)` and `stripServerBasePath(pathname, basePath)` returning an `http.Server`:
+  - **Dual Prefixed + Tailscale-Stripped Routing (Zero Redirect Loops)**: `tailscale funnel --bg --set-path /boxing-mate 5852` strips `/boxing-mate` before forwarding to `127.0.0.1:5852`, whereas direct localhost access (`http://127.0.0.1:5852/boxing-mate/...`) preserves it. The server NEVER redirects `/` to `/boxing-mate/`; instead `stripServerBasePath` maps exact segment matches (`pathname === basePath` -> `'/'`, `pathname.startsWith(basePath + '/')` -> `pathname.slice(basePath.length)`) while ignoring partial segment prefixes like `/boxing-mate-other/...` and seamlessly handling already-stripped paths (`/`, `/api/*`, `/assets/*`).
+  - Rejects non-origin, protocol-relative `//` (both before and after `basePath` stripping), NUL-byte (`400`), and raw/decoded `..` / `%2e%2e` traversal (`403`) request targets before routing.
+  - `GET /api/health` and `GET /boxing-mate/api/health` -> `{ ok: true, port, basePath, llm: { configured, provider }, tts: { configured, provider } }` (never exposes API keys or credentialed URLs; preserves `Dockerfile` `HEALTHCHECK`).
+  - `POST /api/summary` and `POST /boxing-mate/api/summary` -> enforces `64 * 1024` byte max body (`413` with safe stream draining for chunked/streaming bodies), rejects invalid JSON/schema/out-of-range telemetry (`roundDurationSeconds` integer `10..600`, optional enriched metrics including footwork/stance fields, `'footwork'` cues/moments, and up to 6 `keyMoments` items) or malformed event items (`400`), remains backwards-compatible when optional telemetry fields are omitted, and returns `200` `CornermanSummary`.
+  - `POST /api/tts` and `POST /boxing-mate/api/tts` -> enforces `16 * 1024` byte max body (`413`), rejects invalid JSON/control chars/`text > 1200`/invalid `persona` (`400`), returns `503` when unconfigured, `504` on timeout, `502` on upstream failure, or `200` raw audio bytes (`Cache-Control: no-store`, `X-TTS-Provider`, `X-TTS-Cache: HIT | MISS | BYPASS`).
+  - Hardened static serving for `dist/` on `GET`/`HEAD` with strict path-traversal & symlink escape checks (`realpath` containment inside `distRoot`), proper MIME types (`.html`, `.js`, `.css`, `.svg`, `.webmanifest`, `.json`, `.wasm`, etc.), immutable caching on `/assets/` (including `/boxing-mate/assets/`), SPA fallback to `index.html` for navigation routes, `404` for unknown `/api/*` routes, and `405` for unsupported methods.
 
-### Running on Mac mini + Tailscale
+### Running on Mac mini + Tailscale Funnel
 
 - **Docker Compose (Primary One-Command Startup — `Dockerfile`, `.dockerignore`, `docker-compose.yml`)**:
+  - Clone into `~/projects`, optionally copy `.env.example` to `.env`, and run:
+    ```bash
+    mkdir -p ~/projects && cd ~/projects
+    git clone https://github.com/sweetestsj/boxing-mate.git
+    cd boxing-mate
+    docker compose up -d --build
+    tailscale funnel --bg --set-path /boxing-mate 5852
+    ```
   - Multi-stage `Dockerfile`: `builder` (`node:22-alpine`, `npm ci`, `npm run build`) compiles `dist/` and `dist-server/`; `runtime` (`node:22-alpine`, `ENV NODE_ENV=production HOST=0.0.0.0 PORT=5852`, non-root `USER node`, zero runtime `node_modules`) copies only `package.json`, `dist/`, and `dist-server/` with `--chown=node:node` and defines a `/api/health` `HEALTHCHECK`.
   - `.dockerignore` excludes `.git`, `.gitignore`, `.env*`, `node_modules`, `dist`, `dist-server`, `coverage`, `*.log`, `*.tsbuildinfo`, and `.DS_Store` so secrets are never baked into image layers.
   - `docker-compose.yml` defines the default `boxing-mate` service (`docker compose up -d --build`) binding `127.0.0.1:5852:5852`, `restart: unless-stopped`, optional `env_file: [{ path: .env, required: false }]`, `HOST=0.0.0.0` / `PORT=5852` container overrides, and `extra_hosts: ["host.docker.internal:host-gateway"]` so `LOCAL_TTS_URL=http://host.docker.internal:...` reaches Mac mini host TTS servers.
-  - Optional `dev` profile (`boxing-mate-api-dev` on internal `5853` + `boxing-mate-web-dev` on `127.0.0.1:5852:5852`): run `docker compose --profile dev up boxing-mate-web-dev` (after stopping `boxing-mate`) for Vite HMR live dev behind `tailscale serve --bg 5852`.
+  - Optional `dev` profile (`boxing-mate-api-dev` on internal `5853` + `boxing-mate-web-dev` on `127.0.0.1:5852:5852`): run `docker compose --profile dev up boxing-mate-web-dev` (after stopping `boxing-mate`) for Vite HMR live dev behind `tailscale funnel --bg --set-path /boxing-mate 5852`.
 - **Native Option B (Vite HMR + API Proxy)**:
   1. `npm run dev:server` (builds `dist-server/` and starts API server on `127.0.0.1:5853`)
-  2. `npm run dev` (starts Vite on `127.0.0.1:5852`, proxying `/api` to `:5853`)
-  3. `tailscale serve --bg 5852`
+  2. `npm run dev` (starts Vite on `127.0.0.1:5852` at `/boxing-mate/`, proxying `/boxing-mate/api` and `/api` to `:5853`)
+  3. `tailscale funnel --bg --set-path /boxing-mate 5852`
 - **Native Production (Single Process)**:
   1. `npm run build` (runs dual `typecheck`, `vite build`, and `build:server`)
-  2. `npm start` (serves `dist/` + `/api/*` on `127.0.0.1:5852`)
-  3. `tailscale serve --bg 5852`
+  2. `npm start` (serves `dist/` + `/api/*` at both `/boxing-mate/*` and stripped `/*` on `127.0.0.1:5852`)
+  3. `tailscale funnel --bg --set-path /boxing-mate 5852`
+
 

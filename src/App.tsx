@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { resolveAppPath } from './core/apiPath';
 import { BoxingAnalyzer } from './core/analyzer';
 import { CueScheduler } from './core/cueScheduler';
 import { RoundTimer, type RoundTimerEvent } from './core/roundTimer';
@@ -277,7 +278,7 @@ function defaultCreateVoiceAdapter(settings: UserSettings): VoiceAdapter {
   }
   return new HybridVoiceAdapter({
     backend: settings.voiceBackend,
-    endpoint: '/api/tts',
+    endpoint: resolveAppPath('api/tts', import.meta.env?.BASE_URL),
     customEndpoint: settings.customVoiceEndpoint,
   });
 }
@@ -370,7 +371,9 @@ export function App({
   if (!summaryAdapterRef.current) {
     summaryAdapterRef.current =
       injectedSummaryAdapter ??
-      new HttpLlmSummaryAdapter({ endpoint: '/api/summary' });
+      new HttpLlmSummaryAdapter({
+        endpoint: resolveAppPath('api/summary', import.meta.env?.BASE_URL),
+      });
   }
   const bellRef = useRef<WebAudioBell>(injectedBell ?? new WebAudioBell());
   const ownsBellRef = useRef<boolean>(!injectedBell);
@@ -446,7 +449,7 @@ export function App({
     [],
   );
 
-  // Probe server readiness (/api/health) on mount with AbortController cleanup
+  // Probe server readiness (base-aware /api/health) on mount with AbortController cleanup
   useEffect(() => {
     if (typeof globalThis.fetch !== 'function') {
       return;
@@ -457,7 +460,11 @@ export function App({
 
     void (async () => {
       try {
-        const response = await globalThis.fetch('/api/health', {
+        const healthEndpoint = resolveAppPath(
+          'api/health',
+          import.meta.env?.BASE_URL,
+        );
+        const response = await globalThis.fetch(healthEndpoint, {
           method: 'GET',
           signal: controller?.signal,
         });
