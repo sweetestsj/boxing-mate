@@ -497,6 +497,10 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
     expect(systemText).toContain('keyMoments');
     expect(systemText).toContain('counter risk');
     expect(systemText).toContain('footworkRating');
+    expect(systemText).toContain('headline: <= 8 words');
+    expect(systemText).toContain('<= 12 words each');
+    expect(systemText).toContain('<= 14 words each');
+    expect(systemText).toContain('spokenText: <= 28 words');
 
     const userText = sentPayload.contents?.[0]?.parts?.[0]?.text ?? '{}';
     const parsedUserPayload = JSON.parse(userText) as Record<string, unknown>;

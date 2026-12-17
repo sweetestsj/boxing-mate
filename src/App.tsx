@@ -187,7 +187,7 @@ function describeVoiceQuality(
       tier: 'muted',
       title: 'Voice Coaching Muted',
       detail:
-        'Turn Voice On below whenever you want live coaching cues and spoken round breakdowns.',
+        'Turn Voice On below whenever you want live mid-round coaching cues.',
       summaryLine,
     };
   }
@@ -327,7 +327,6 @@ export function App({
 
   const [summary, setSummary] = useState<CornermanSummary | null>(null);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
-  const [isSpeakingSummary, setIsSpeakingSummary] = useState(false);
 
   const [hud, setHud] = useState<HudState>(() => ({
     phase: 'idle',
@@ -422,7 +421,6 @@ export function App({
   const sourceModeRef = useRef<SourceMode>(sourceMode);
   const isFinalizingRef = useRef<boolean>(false);
   const roundGenerationRef = useRef<number>(0);
-  const summarySpeechEpochRef = useRef<number>(0);
   const voiceMountedRef = useRef<boolean>(false);
 
   hudRef.current = hud;
@@ -628,7 +626,6 @@ export function App({
       if (ownsWakeLockRef.current && wakeLockRef.current) {
         void wakeLockRef.current.dispose();
       }
-      summarySpeechEpochRef.current += 1;
       voiceRef.current?.stop();
       if (ownsVoiceRef.current) {
         (voiceRef.current as { dispose?: () => void } | null)?.dispose?.();
@@ -638,29 +635,6 @@ export function App({
       }
     };
   }, [stopLoop, stopCameraTracks]);
-
-  const speakSummaryText = useCallback(
-    (text: string, activeSettings: UserSettings) => {
-      if (!voiceRef.current) {
-        return;
-      }
-      const speechEpoch = ++summarySpeechEpochRef.current;
-      setIsSpeakingSummary(true);
-      void Promise.resolve(
-        voiceRef.current.speak(text, {
-          persona: activeSettings.voicePersona,
-          customEndpoint: activeSettings.customVoiceEndpoint,
-        }),
-      )
-        .catch(() => {})
-        .finally(() => {
-          if (speechEpoch === summarySpeechEpochRef.current) {
-            setIsSpeakingSummary(false);
-          }
-        });
-    },
-    [],
-  );
 
   const speakCue = useCallback((cue: CoachingCue, activeSettings: UserSettings) => {
     const formatted = formatCueForPersona(cue, activeSettings.voicePersona);
@@ -688,6 +662,7 @@ export function App({
 
       try {
         stopLoop();
+        voiceRef.current?.stop();
 
         bellRef.current.ringRoundEnd();
         void wakeLockRef.current?.release();
@@ -763,15 +738,11 @@ export function App({
           isRecording: false,
           wakeLockActive: false,
         });
-
-        if (activeSettings.voiceEnabled && voiceRef.current) {
-          speakSummaryText(generated.spokenText, activeSettings);
-        }
       } finally {
         isFinalizingRef.current = false;
       }
     },
-    [commitHud, speakSummaryText, stopLoop],
+    [commitHud, stopLoop],
   );
 
   const handleTimerEvents = useCallback(
@@ -937,14 +908,12 @@ export function App({
   const resetRoundState = useCallback(
     (durationSeconds: RoundDurationSeconds) => {
       roundGenerationRef.current += 1;
-      summarySpeechEpochRef.current += 1;
       stopLoop();
       isFinalizingRef.current = false;
       currentCueRef.current = null;
       cueExpiryMsRef.current = 0;
       guardAlertUntilMsRef.current = 0;
       voiceRef.current?.stop();
-      setIsSpeakingSummary(false);
       setSummary(null);
       recorderRef.current.revoke();
       setRecordedVideoUrl(null);
@@ -983,9 +952,7 @@ export function App({
     }
 
     roundGenerationRef.current += 1;
-    summarySpeechEpochRef.current += 1;
     voiceRef.current?.stop();
-    setIsSpeakingSummary(false);
 
     // Synchronous user-gesture unlocks for mobile/Bluetooth Web Audio & Web Speech
     bellRef.current.unlock();
@@ -1152,23 +1119,6 @@ export function App({
     replayUrlRef.current = nextUrl;
     setReplayFileName(file.name);
     setReplayVideoUrl(nextUrl);
-  };
-
-  const handleToggleSummarySpeech = () => {
-    if (!summary || !voiceRef.current) {
-      return;
-    }
-    if (isSpeakingSummary) {
-      summarySpeechEpochRef.current += 1;
-      voiceRef.current.stop();
-      setIsSpeakingSummary(false);
-      return;
-    }
-    if (!settings.voiceEnabled) {
-      return;
-    }
-    voiceRef.current.unlock();
-    speakSummaryText(summary.spokenText, settings);
   };
 
   const handleTestVoice = () => {
@@ -1536,10 +1486,7 @@ export function App({
       {summary && (
         <SummaryModal
           summary={summary}
-          isSpeaking={isSpeakingSummary}
-          voiceEnabled={settings.voiceEnabled}
           recordedVideoUrl={recordedVideoUrl}
-          onToggleSpeech={handleToggleSummarySpeech}
           onNextRound={() => resetRoundState(settings.roundDurationSeconds)}
           onDone={() => resetRoundState(settings.roundDurationSeconds)}
         />

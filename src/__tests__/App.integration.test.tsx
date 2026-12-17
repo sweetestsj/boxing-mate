@@ -144,12 +144,16 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
     expect(screen.getByText('ACTIVE')).toBeInTheDocument();
 
-    // End Round early -> rings end bell, computes real CornermanSummary, opens SummaryModal & auto-speaks
+    // End Round early -> rings end bell, silences any in-flight mid-round cue, renders silent text-only SummaryModal
+    const spokenBeforeEnd = spokenTexts.length;
+    const stoppedBeforeEnd = voiceStopped;
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'End Round' }));
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(bellEndSpy).toHaveBeenCalledTimes(1);
+    expect(voiceStopped).toBeGreaterThan(stoppedBeforeEnd);
+    expect(spokenTexts).toHaveLength(spokenBeforeEnd);
 
     const dialog = screen.getByRole('dialog');
     expect(dialog).toBeInTheDocument();
@@ -161,8 +165,13 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(scorecardEl).toHaveTextContent('% balance');
     expect(screen.getByText('What Worked')).toBeInTheDocument();
     expect(screen.getByText('Next Round Focus')).toBeInTheDocument();
-    // Auto-spoke summary breakdown
-    expect(spokenTexts[spokenTexts.length - 1]).toContain('Time, kid!');
+    expect(
+      screen.queryByRole('button', { name: 'Replay Breakdown' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Stop Audio' }),
+    ).not.toBeInTheDocument();
+    expect(dialog).not.toHaveTextContent('Time, kid!');
 
     // Next Round resets cleanly back to idle
     fireEvent.click(screen.getByRole('button', { name: 'Next Round' }));
@@ -174,7 +183,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(
       screen.getByRole('button', { name: 'Start Round' }),
     ).toBeInTheDocument();
-    expect(voiceStopped).toBeGreaterThanOrEqual(1);
+    expect(voiceStopped).toBeGreaterThanOrEqual(2);
   });
 
   it('cancels cleanly back to idle when cancelling during 3s countdown without opening SummaryModal', () => {
@@ -303,18 +312,19 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     }
   });
 
-  it('guards SummaryModal speech toggle against stale speak() settlement and falls back cleanly if SummaryAdapter rejects', async () => {
-    const speakResolvers: Array<() => void> = [];
+  it('silences in-flight cues on natural 0:00 round end without calling voice.speak() for summary and falls back cleanly if SummaryAdapter rejects', async () => {
+    const spokenTexts: string[] = [];
+    let voiceStops = 0;
     const fakeVoice: VoiceAdapter = {
-      id: 'deferred-voice',
+      id: 'natural-end-voice',
       isSupported: () => true,
       unlock() {},
-      speak() {
-        return new Promise<void>((resolve) => {
-          speakResolvers.push(resolve);
-        });
+      async speak(text) {
+        spokenTexts.push(text);
       },
-      stop() {},
+      stop() {
+        voiceStops += 1;
+      },
     };
 
     const failingSummaryAdapter: SummaryAdapter = {
@@ -331,48 +341,46 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       />,
     );
 
+    // Select minimum 0:10 round length so natural 0:00 expiration completes cleanly
+    fireEvent.change(screen.getByLabelText('Round minutes'), {
+      target: { value: '0' },
+    });
+    fireEvent.change(screen.getByLabelText('Round seconds'), {
+      target: { value: '10' },
+    });
     fireEvent.click(screen.getByRole('tab', { name: 'Demo' }));
     fireEvent.click(screen.getByRole('button', { name: 'Start Round' }));
 
+    // Advance through 3s countdown + 9.5s active (triggers mid-round cues)
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(3100);
+      await vi.advanceTimersByTimeAsync(12_500);
     });
     expect(screen.getByText('ACTIVE')).toBeInTheDocument();
+    const midRoundCueCount = spokenTexts.length;
+    expect(midRoundCueCount).toBeGreaterThanOrEqual(1);
+    const stopsBeforeNaturalEnd = voiceStops;
 
-    // End round with failing SummaryAdapter -> falls back to DeterministicSummaryAdapter
+    // Advance past 0:00 natural round end -> voice.stop() called, voice.speak() NOT called for summary!
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'End Round' }));
-      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(800);
     });
-
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Stop Audio' })).toBeInTheDocument();
-
-    // User clicks Stop Audio, then Replay Breakdown while speak1 is still unresolved
-    fireEvent.click(screen.getByRole('button', { name: 'Stop Audio' }));
-    expect(
-      screen.getByRole('button', { name: 'Replay Breakdown' }),
-    ).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Replay Breakdown' }));
-    expect(screen.getByRole('button', { name: 'Stop Audio' })).toBeInTheDocument();
-    expect(speakResolvers).toHaveLength(2);
-
-    // Resolve stale speak1 -> Stop Audio MUST stay active for speak2!
     await act(async () => {
-      speakResolvers[0]();
       await Promise.resolve();
     });
-    expect(screen.getByRole('button', { name: 'Stop Audio' })).toBeInTheDocument();
 
-    // Resolve speak2 -> now flips back to Replay Breakdown
-    await act(async () => {
-      speakResolvers[1]();
-      await Promise.resolve();
-    });
+    expect(voiceStops).toBeGreaterThan(stopsBeforeNaturalEnd);
+    expect(spokenTexts).toHaveLength(midRoundCueCount);
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getByText('What Worked')).toBeInTheDocument();
+    expect(screen.getByText('Next Round Focus')).toBeInTheDocument();
     expect(
-      screen.getByRole('button', { name: 'Replay Breakdown' }),
-    ).toBeInTheDocument();
+      screen.queryByRole('button', { name: 'Stop Audio' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Replay Breakdown' }),
+    ).not.toBeInTheDocument();
   });
 
   it('revokes recorded Blob URL if mode changes while recorder.stop() is pending in finalizeRound', async () => {
@@ -478,11 +486,13 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(
       screen.getByText('Server LLM Cornerman Breakdown'),
     ).toBeInTheDocument();
+    expect(screen.getByText('Active jab tempo')).toBeInTheDocument();
+    expect(screen.getByText('Tighten right hand return')).toBeInTheDocument();
     expect(
-      screen.getByText(
+      screen.queryByText(
         'Crisp shadowboxing round. Keep snapping that jab and tucking your chin on exits.',
       ),
-    ).toBeInTheDocument();
+    ).not.toBeInTheDocument();
   });
 
   it('always posts round summaries to /api/summary even when customVoiceEndpoint is configured in settings', async () => {
