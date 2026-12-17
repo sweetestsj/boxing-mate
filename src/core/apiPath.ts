@@ -3,18 +3,37 @@ export const DEFAULT_APP_BASE_URL = '/boxing-mate/';
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const WHITESPACE_RE = /\s/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const SAFE_BASE_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+const ENCODED_TRAVERSAL_RE = /%2e|%2f|%5c|\\/i;
 const MAX_PATH_LENGTH = 2048;
 
-function hasTraversalSegment(pathPart: string): boolean {
-  if (/%2e%2e/i.test(pathPart)) {
-    return true;
-  }
-  const segments = pathPart.split('/');
+function hasUnsafeRelativeSegment(candidate: string): boolean {
+  const segments = candidate.split('/');
   for (const segment of segments) {
-    const lowered = segment.toLowerCase();
-    if (lowered === '..' || lowered === '.%2e' || lowered === '%2e.') {
+    if (segment === '.' || segment === '..') {
       return true;
     }
+  }
+  return false;
+}
+
+function hasTraversalSegment(pathPart: string): boolean {
+  if (ENCODED_TRAVERSAL_RE.test(pathPart)) {
+    return true;
+  }
+  if (hasUnsafeRelativeSegment(pathPart)) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(pathPart);
+    if (
+      ENCODED_TRAVERSAL_RE.test(decoded) ||
+      hasUnsafeRelativeSegment(decoded)
+    ) {
+      return true;
+    }
+  } catch {
+    return true;
   }
   return false;
 }
@@ -37,7 +56,8 @@ function splitPathAndSuffix(rawPath: string): { pathPart: string; suffix: string
 
 /**
  * Pure, DOM-free base URL normalizer returning `'/'` or `'/<prefix>/'`.
- * Falls back to `'/boxing-mate/'` when missing, empty, or unsafe.
+ * Rejects schemes (`:`), encoded tokens (`%`), backslashes, whitespace, control chars,
+ * `..`/`.` segments, and non-matching segments, falling back to `'/boxing-mate/'`.
  */
 export function normalizeBaseUrl(baseUrl?: string): string {
   if (typeof baseUrl !== 'string') {
@@ -51,33 +71,35 @@ export function normalizeBaseUrl(baseUrl?: string): string {
   if (trimmed === '') {
     return DEFAULT_APP_BASE_URL;
   }
+  if (trimmed === '/') {
+    return '/';
+  }
   if (
     trimmed.length > MAX_PATH_LENGTH ||
     WHITESPACE_RE.test(trimmed) ||
     trimmed.includes('\\') ||
+    trimmed.includes(':') ||
+    trimmed.includes('%') ||
     trimmed.includes('?') ||
     trimmed.includes('#') ||
-    trimmed.includes('://') ||
     trimmed.includes('//')
   ) {
     return DEFAULT_APP_BASE_URL;
-  }
-
-  if (trimmed === '/') {
-    return '/';
   }
 
   const stripped = trimmed.replace(/^\/|\/$/g, '');
   if (stripped === '') {
     return '/';
   }
-  if (hasTraversalSegment(stripped)) {
-    return DEFAULT_APP_BASE_URL;
-  }
 
   const segments = stripped.split('/');
   for (const segment of segments) {
-    if (segment === '' || segment === '.') {
+    if (
+      segment === '' ||
+      segment === '.' ||
+      segment === '..' ||
+      !SAFE_BASE_SEGMENT_RE.test(segment)
+    ) {
       return DEFAULT_APP_BASE_URL;
     }
   }

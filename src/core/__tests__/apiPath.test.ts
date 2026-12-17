@@ -16,20 +16,30 @@ describe('apiPath (normalizeBaseUrl & resolveAppPath)', () => {
     expect(normalizeBaseUrl('boxing-mate')).toBe('/boxing-mate/');
     expect(normalizeBaseUrl('boxing-mate/')).toBe('/boxing-mate/');
     expect(normalizeBaseUrl(' /apps/boxing-mate ')).toBe('/apps/boxing-mate/');
+    expect(normalizeBaseUrl('/boxing_mate-v1.0')).toBe('/boxing_mate-v1.0/');
   });
 
-  it('rejects unsafe or malformed base URLs back to /boxing-mate/', () => {
+  it('rejects unsafe or malformed base URLs (schemes, ":", "%", traversal, invalid segment chars) back to /boxing-mate/', () => {
     for (const unsafe of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'http://evil.com/boxing-mate',
+      'https://evil.example.com/boxing-mate',
+      'https:evil',
       '//evil.example.com',
       '///',
       '/boxing-mate//',
-      'https://evil.example.com/boxing-mate',
+      '/boxing-mate/..',
+      '/boxing-mate/.',
       '/boxing-mate/../other',
       '/boxing-mate/%2e%2e',
+      '/boxing-mate/..%2fsecret',
+      '/boxing-mate/foo%20bar',
       '/boxing-mate/./sub',
       '/boxing-mate\\evil',
       '/boxing-mate?x=1',
       '/boxing-mate#frag',
+      '/boxing-mate/bad$seg',
       '/boxing-mate\u0000',
       '/boxing mate',
     ]) {
@@ -61,7 +71,7 @@ describe('apiPath (normalizeBaseUrl & resolveAppPath)', () => {
     expect(resolveAppPath('/', '/')).toBe('/');
   });
 
-  it('rejects unsafe relative paths back to the normalized base URL', () => {
+  it('rejects unsafe relative paths and encoded/decoded traversal tokens back to the normalized base URL', () => {
     for (const unsafe of [
       '//evil.example.com/api/tts',
       '///evil.example.com/api/tts',
@@ -69,8 +79,16 @@ describe('apiPath (normalizeBaseUrl & resolveAppPath)', () => {
       'https://evil.example.com/tts',
       '../package.json',
       './../package.json',
+      '.',
+      'api/./secret',
       'api/../secret',
       'api/%2e%2e/secret',
+      'api/.%2e/secret',
+      'api/..%2fsecret',
+      'api/%2f..%2fsecret',
+      'api/%252e%252e/secret',
+      'api/%5csecret',
+      'api/tts%ZZ',
       'api/tts\\evil',
       'api/tts\u0000evil',
       'api/with space',

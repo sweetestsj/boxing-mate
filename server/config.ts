@@ -281,10 +281,11 @@ export function sanitizeLocalTtsUrl(raw: unknown): string {
 }
 
 const MAX_BASE_PATH_LENGTH = 256;
+const SAFE_BASE_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
 
 /**
  * Normalizes `BASE_PATH` with a leading slash and no trailing slash (`'/boxing-mate'`),
- * or `''` when explicitly set to `'/'`. Rejects control chars, `..`, `\\`, and `//`.
+ * or `''` when explicitly set to `'/'`. Rejects `:`, `%`, control chars, `.`/`..`, `\\`, and `//`.
  */
 export function normalizeServerBasePath(raw: unknown): string {
   if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) {
@@ -302,9 +303,10 @@ export function normalizeServerBasePath(raw: unknown): string {
     trimmed.length > MAX_BASE_PATH_LENGTH ||
     /\s/.test(trimmed) ||
     trimmed.includes('\\') ||
+    trimmed.includes(':') ||
+    trimmed.includes('%') ||
     trimmed.includes('?') ||
     trimmed.includes('#') ||
-    trimmed.includes('://') ||
     trimmed.includes('//')
   ) {
     return DEFAULT_BASE_PATH;
@@ -314,34 +316,15 @@ export function normalizeServerBasePath(raw: unknown): string {
   if (stripped === '') {
     return '';
   }
-  if (/%2e%2e/i.test(stripped)) {
-    return DEFAULT_BASE_PATH;
-  }
 
   const segments = stripped.split('/');
   for (const segment of segments) {
-    const lowered = segment.toLowerCase();
     if (
       segment === '' ||
       segment === '.' ||
-      lowered === '..' ||
-      lowered === '.%2e' ||
-      lowered === '%2e.'
+      segment === '..' ||
+      !SAFE_BASE_SEGMENT_RE.test(segment)
     ) {
-      return DEFAULT_BASE_PATH;
-    }
-    try {
-      const decoded = decodeURIComponent(segment);
-      if (
-        decoded === '.' ||
-        decoded === '..' ||
-        decoded.includes('/') ||
-        decoded.includes('\\') ||
-        CONTROL_CHAR_RE.test(decoded)
-      ) {
-        return DEFAULT_BASE_PATH;
-      }
-    } catch {
       return DEFAULT_BASE_PATH;
     }
   }
