@@ -37,13 +37,26 @@ export const MAX_TELEMETRY_PPM = 10_000;
 
 const MIN_EFFECTIVE_ELAPSED_MS = 1;
 const MIN_SHOULDER_WIDTH = 0.03;
-const PUNCH_EXTEND_REACH_RATIO = 1.12;
-const PUNCH_RETRACT_REACH_RATIO = 0.95;
-const PUNCH_MIN_ELBOW_ANGLE_DEG = 130;
-const PUNCH_RETRACT_ELBOW_ANGLE_DEG = 115;
-const PUNCH_MIN_SPEED_NORM = 1.5;
+const PUNCH_EXTEND_REACH_RATIO = 1.05;
+const PUNCH_RETRACT_REACH_RATIO = 0.90;
+const PUNCH_MIN_ELBOW_ANGLE_DEG = 122;
+const PUNCH_RETRACT_ELBOW_ANGLE_DEG = 105;
+const PUNCH_MIN_SPEED_NORM = 1.35;
+const PUNCH_FORWARD_EXTEND_Z_RATIO = 0.18;
+const PUNCH_FORWARD_RETRACT_Z_RATIO = 0.10;
+const PUNCH_FORWARD_MIN_SPEED_NORM = 1.2;
+const PUNCH_FORWARD_MIN_ELBOW_ANGLE_DEG = 100;
+const PUNCH_FORWARD_RETRACT_ELBOW_ANGLE_DEG = 95;
 const PUNCH_REFRACTORY_MS = 180;
 const PUNCH_GUARD_GRACE_MS = 250;
+
+const GUARD_DROP_CHIN_OFFSET_RATIO = 0.24;
+const GUARD_DROP_SHOULDER_OFFSET_RATIO = 0.16;
+
+const HAND_IMBALANCE_MIN_PUNCHES = 6;
+const HAND_IMBALANCE_WINDOW = 8;
+const HAND_IMBALANCE_NUMERATOR = 4;
+const HAND_IMBALANCE_DENOMINATOR = 5;
 
 const HEAD_LOW_VARIANCE_THRESHOLD = 0.0025;
 const HEAD_HIGH_VARIANCE_THRESHOLD = 0.015;
@@ -87,6 +100,7 @@ export interface BoxingAnalyzerOptions {
 
 interface ArmTrackingState {
   phase: 'retracted' | 'extended';
+  extendedMode: 'lateral' | 'forward' | 'both' | null;
   lastWrist: PoseLandmark | null;
   lastPunchActiveOffsetMs: number | null;
   lastPunchSegmentId: number | null;
@@ -166,6 +180,7 @@ interface CompletedExchange {
 function createInitialArmState(): ArmTrackingState {
   return {
     phase: 'retracted',
+    extendedMode: null,
     lastWrist: null,
     lastPunchActiveOffsetMs: null,
     lastPunchSegmentId: null,
@@ -180,6 +195,7 @@ function createInitialArmState(): ArmTrackingState {
 
 function clearTransientArmTracking(arm: ArmTrackingState): void {
   arm.phase = 'retracted';
+  arm.extendedMode = null;
   arm.lastWrist = null;
   arm.dropCandidateActiveStartMs = null;
   arm.dropCandidateSegmentId = null;
@@ -818,6 +834,17 @@ export class BoxingAnalyzer {
           finalizedForStreak: false,
         };
       }
+      if (this.currentExchange.punchCount >= 3) {
+        candidates.push(
+          this.createCue(
+            'positive',
+            'medium',
+            `Crisp ${this.currentExchange.punchCount}-punch flurry — now slip off the line!`,
+            timestampMs,
+            'combo_flurry',
+          ),
+        );
+      }
     } else if (
       this.currentExchange &&
       !this.currentExchange.gapInterrupted &&
@@ -878,6 +905,54 @@ export class BoxingAnalyzer {
             'post_combo_head',
           ),
         );
+      }
+    }
+
+    // 3c. Hand imbalance observation (one hand >= 80% of last 8 punches once >= 6 punches thrown)
+    const totalPunchesSoFar = this.leftPunches + this.rightPunches;
+    if (
+      totalPunchesSoFar >= HAND_IMBALANCE_MIN_PUNCHES &&
+      inactivityMs < this.lullThresholdMs
+    ) {
+      const recentWindow = this.punchRecords.slice(-HAND_IMBALANCE_WINDOW);
+      const windowCount = recentWindow.length;
+      if (windowCount > 0) {
+        let windowLeft = 0;
+        let windowRight = 0;
+        for (const rec of recentWindow) {
+          if (rec.side === 'left') {
+            windowLeft += 1;
+          } else {
+            windowRight += 1;
+          }
+        }
+        if (
+          windowLeft * HAND_IMBALANCE_DENOMINATOR >=
+          windowCount * HAND_IMBALANCE_NUMERATOR
+        ) {
+          candidates.push(
+            this.createCue(
+              'lull',
+              'medium',
+              'All lefts right now — follow your jab with the right cross!',
+              timestampMs,
+              'left_heavy',
+            ),
+          );
+        } else if (
+          windowRight * HAND_IMBALANCE_DENOMINATOR >=
+          windowCount * HAND_IMBALANCE_NUMERATOR
+        ) {
+          candidates.push(
+            this.createCue(
+              'lull',
+              'medium',
+              'Loading up the right — establish your left jab first!',
+              timestampMs,
+              'right_heavy',
+            ),
+          );
+        }
       }
     }
 
@@ -1335,18 +1410,34 @@ export class BoxingAnalyzer {
     const elbowAngleDeg = computeElbowAngleDeg(shoulder, elbow, wrist);
 
     let speedNorm = 0;
+    let forwardZSpeedNorm = 0;
     if (arm.lastWrist !== null && dtMs > 0) {
+      const dtSec = dtMs / 1000;
       const dist = distance3D(wrist, arm.lastWrist);
-      speedNorm = dist / shoulderWidth / (dtMs / 1000);
+      speedNorm = dist / shoulderWidth / dtSec;
+      forwardZSpeedNorm = (arm.lastWrist.z - wrist.z) / shoulderWidth / dtSec;
     }
     arm.lastWrist = { ...wrist };
 
     if (arm.phase === 'extended') {
-      if (
+      const lateralRetracted =
         reachRatio <= PUNCH_RETRACT_REACH_RATIO ||
-        elbowAngleDeg <= PUNCH_RETRACT_ELBOW_ANGLE_DEG
-      ) {
+        elbowAngleDeg <= PUNCH_RETRACT_ELBOW_ANGLE_DEG;
+      const forwardRetracted =
+        wrist.z >= shoulder.z - PUNCH_FORWARD_RETRACT_Z_RATIO * shoulderWidth ||
+        (reachRatio <= PUNCH_RETRACT_REACH_RATIO &&
+          elbowAngleDeg <= PUNCH_FORWARD_RETRACT_ELBOW_ANGLE_DEG);
+
+      const shouldRetract =
+        arm.extendedMode === 'lateral'
+          ? lateralRetracted
+          : arm.extendedMode === 'forward'
+            ? forwardRetracted
+            : lateralRetracted && forwardRetracted;
+
+      if (shouldRetract) {
         arm.phase = 'retracted';
+        arm.extendedMode = null;
       }
       return null;
     }
@@ -1356,13 +1447,23 @@ export class BoxingAnalyzer {
       arm.lastPunchSegmentId !== this.trackingSegmentId ||
       activeNowMs - arm.lastPunchActiveOffsetMs >= PUNCH_REFRACTORY_MS;
 
-    if (
-      refractoryElapsed &&
+    const isLateralPunch =
       reachRatio >= PUNCH_EXTEND_REACH_RATIO &&
       elbowAngleDeg >= PUNCH_MIN_ELBOW_ANGLE_DEG &&
-      speedNorm >= PUNCH_MIN_SPEED_NORM
-    ) {
+      speedNorm >= PUNCH_MIN_SPEED_NORM;
+    const isForwardPunch =
+      wrist.z < shoulder.z - PUNCH_FORWARD_EXTEND_Z_RATIO * shoulderWidth &&
+      forwardZSpeedNorm >= PUNCH_FORWARD_MIN_SPEED_NORM &&
+      elbowAngleDeg >= PUNCH_FORWARD_MIN_ELBOW_ANGLE_DEG;
+
+    if (refractoryElapsed && (isLateralPunch || isForwardPunch)) {
       arm.phase = 'extended';
+      arm.extendedMode =
+        isLateralPunch && isForwardPunch
+          ? 'both'
+          : isLateralPunch
+            ? 'lateral'
+            : 'forward';
       arm.lastPunchActiveOffsetMs = activeNowMs;
       arm.lastPunchSegmentId = this.trackingSegmentId;
       return {
@@ -1402,8 +1503,8 @@ export class BoxingAnalyzer {
     }
 
     const guardThresholdY = Math.max(
-      chinY + 0.12 * shoulderWidth,
-      shoulder.y + 0.05 * shoulderWidth,
+      chinY + GUARD_DROP_CHIN_OFFSET_RATIO * shoulderWidth,
+      shoulder.y + GUARD_DROP_SHOULDER_OFFSET_RATIO * shoulderWidth,
     );
     const isDropped = wrist.y > guardThresholdY;
 
@@ -1488,22 +1589,26 @@ export class BoxingAnalyzer {
       }
     }
 
-    const handLabel = side === 'left' ? 'left' : 'right';
-    const oppositeLabel = side === 'left' ? 'right' : 'left';
     if (arm.dropActiveWhilePunching) {
       return this.createCue(
         'guard',
         'high',
-        `Keep your ${handLabel} hand up while throwing your ${oppositeLabel}!`,
+        side === 'left'
+          ? 'Your left hand dropped on that right — glue it to your cheek!'
+          : 'Your right hand dropped on that left — glue it to your cheek!',
         timestampMs,
-        'guard_drop_punching',
+        side === 'left'
+          ? 'left_guard_drop_punching'
+          : 'right_guard_drop_punching',
       );
     }
 
     return this.createCue(
       'guard',
       'high',
-      `Bring your ${handLabel} hand back up to protect your chin!`,
+      side === 'left'
+        ? 'Your left hand drifted low — snap it back to your cheek!'
+        : 'Your right hand drifted low — glue it to your cheek!',
       timestampMs,
       side === 'left' ? 'left_guard_drop' : 'right_guard_drop',
     );

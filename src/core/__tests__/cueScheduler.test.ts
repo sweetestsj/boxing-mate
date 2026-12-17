@@ -3,6 +3,7 @@ import {
   CUE_CATEGORY_RANK,
   CueScheduler,
   DEFAULT_GLOBAL_COOLDOWN_MS,
+  DEFAULT_PER_CATEGORY_COOLDOWN_MS,
   DEFAULT_PER_ISSUE_COOLDOWN_MS,
 } from '../cueScheduler';
 import type { CoachingCue, CueCategory, CuePriority } from '../types';
@@ -62,9 +63,11 @@ describe('CueScheduler', () => {
   });
 
   it('enforces default 5500ms global cooldown and 12000ms per-issue cooldown', () => {
-    const scheduler = new CueScheduler();
+    // Disable perCategoryCooldownMs here to isolate pure global & per-issue cooldown behavior
+    const scheduler = new CueScheduler({ perCategoryCooldownMs: {} });
     expect(DEFAULT_GLOBAL_COOLDOWN_MS).toBe(5500);
     expect(DEFAULT_PER_ISSUE_COOLDOWN_MS).toBe(12_000);
+    expect(DEFAULT_PER_CATEGORY_COOLDOWN_MS).toEqual({ guard: 12_000 });
 
     const guardLeft = makeCue('guard', 'high', 'left_guard_drop');
     const guardRight = makeCue('guard', 'high', 'right_guard_drop');
@@ -90,6 +93,94 @@ describe('CueScheduler', () => {
     // At 13_000ms (12_000ms since t=1000 and 6500ms since t=6500) -> guardLeft allowed again
     expect(scheduler.selectCue([guardLeft], 13_000)?.issueKey).toBe(
       'left_guard_drop',
+    );
+  });
+
+  it('enforces default guard anti-monopoly cooldown (12000ms) so left/right guard cannot starve other categories, while allowing critical pacing bypass', () => {
+    const scheduler = new CueScheduler();
+
+    const guardLeft = makeCue('guard', 'high', 'left_guard_drop');
+    const guardRight = makeCue('guard', 'high', 'right_guard_drop');
+    const footwork = makeCue('footwork', 'high', 'crossed_feet');
+    const singleShots = makeCue('lull', 'high', 'single_shots');
+    const leftHeavy = makeCue('lull', 'medium', 'left_heavy');
+    const staticHead = makeCue('head_movement', 'medium', 'static_head');
+
+    // t=1000: left_guard_drop beats footwork/head/lull
+    expect(
+      scheduler.selectCue([guardLeft, footwork, staticHead], 1000)?.issueKey,
+    ).toBe('left_guard_drop');
+
+    // t=6500 (5.5s later): right_guard_drop is blocked by 12s guard category cooldown -> footwork gets the slot!
+    expect(scheduler.selectCue([guardLeft, guardRight], 6500)).toBeNull();
+    expect(
+      scheduler.selectCue(
+        [guardLeft, guardRight, footwork, singleShots, leftHeavy, staticHead],
+        6500,
+      )?.issueKey,
+    ).toBe('crossed_feet');
+
+    // t=12_000 (11s since t=1000 guard cue < 12s): right_guard_drop is still blocked -> lull (left_heavy / single_shots) or head_movement surfaces!
+    expect(
+      scheduler.selectCue([guardRight, leftHeavy, staticHead], 12_000)
+        ?.issueKey,
+    ).toBe('left_heavy');
+
+    // t=17_500 (5.5s after t=12_000, and 16.5s >= 12s since t=1000 guard cue): right_guard_drop is eligible again!
+    expect(
+      scheduler.selectCue([guardRight, staticHead], 17_500)?.issueKey,
+    ).toBe('right_guard_drop');
+
+    // Reset clears category cooldown immediately
+    scheduler.reset();
+    expect(scheduler.selectCue([guardLeft], 500)?.issueKey).toBe(
+      'left_guard_drop',
+    );
+    expect(scheduler.selectCue([guardRight, staticHead], 6000)?.issueKey).toBe(
+      'static_head',
+    );
+
+    // Custom perCategoryCooldownMs & critical pacing bypass (even when pacing category cooldown is configured)
+    const customScheduler = new CueScheduler({
+      perCategoryCooldownMs: {
+        guard: Number.NaN, // falls back to 12_000 default for guard
+        footwork: 15_000,
+        pacing: 60_000,
+      },
+    });
+    const warning30 = makeCue(
+      'pacing',
+      'critical',
+      'warning_30s',
+      '30 seconds left!',
+    );
+    const warning10 = makeCue(
+      'pacing',
+      'critical',
+      'warning_10s',
+      '10 seconds left!',
+    );
+    expect(customScheduler.selectCue([guardLeft], 1000)?.issueKey).toBe(
+      'left_guard_drop',
+    );
+    // NaN guard override still fell back to 12_000ms
+    expect(customScheduler.selectCue([guardRight], 6500)).toBeNull();
+    // Custom footwork 15s cooldown blocks a second footwork issue within 15s
+    expect(customScheduler.selectCue([footwork], 6500)?.issueKey).toBe(
+      'crossed_feet',
+    );
+    expect(
+      customScheduler.selectCue(
+        [makeCue('footwork', 'medium', 'flat_footed')],
+        12_000,
+      ),
+    ).toBeNull();
+    // Critical pacing cues bypass both global and category cooldowns
+    expect(customScheduler.selectCue([warning30], 12_200)?.issueKey).toBe(
+      'warning_30s',
+    );
+    expect(customScheduler.selectCue([warning10], 12_500)?.issueKey).toBe(
+      'warning_10s',
     );
   });
 
