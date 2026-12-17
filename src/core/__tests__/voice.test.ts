@@ -87,32 +87,134 @@ describe('VOICE_PERSONAS & formatCueForPersona', () => {
     );
 
     for (const issueKey of [
-      'single_shots',
+      'left_guard_drop',
+      'right_guard_drop',
+      'left_guard_drop_punching',
+      'right_guard_drop_punching',
       'guard_drop_punching',
+      'left_heavy',
+      'right_heavy',
+      'combo_flurry',
+      'single_shots',
       'post_combo_head',
+      'static_head',
       'crossed_feet',
       'flat_footed',
+      'inactivity_lull',
+      'good_rhythm',
+      'warning_30s',
+      'warning_10s',
     ]) {
-      const cue: CoachingCue = {
-        id: `k-${issueKey}`,
-        category:
-          issueKey === 'crossed_feet' || issueKey === 'flat_footed'
-            ? 'footwork'
-            : 'guard',
-        priority: 'high',
-        text: 'Fallback text',
-        timestampMs: 3000,
-        issueKey,
-      };
-      const variants = new Set(
-        VOICE_PERSONA_IDS.map((id) => formatCueForPersona(cue, id)),
-      );
-      expect(variants.has('Fallback text')).toBe(false);
-      expect(variants.size).toBe(VOICE_PERSONA_IDS.length);
-      for (const text of variants) {
-        expect(text.length).toBeLessThanOrEqual(160);
+      for (const suffix of ['1', '2', '3']) {
+        const cue: CoachingCue = {
+          id: `${issueKey}-${suffix}`,
+          category:
+            issueKey === 'crossed_feet' || issueKey === 'flat_footed'
+              ? 'footwork'
+              : issueKey === 'warning_30s' || issueKey === 'warning_10s'
+                ? 'pacing'
+                : 'guard',
+          priority: 'high',
+          text: 'Fallback text',
+          timestampMs: 3000,
+          issueKey,
+        };
+        const variants = new Set(
+          VOICE_PERSONA_IDS.map((id) => formatCueForPersona(cue, id)),
+        );
+        expect(variants.has('Fallback text')).toBe(false);
+        expect(variants.size).toBe(VOICE_PERSONA_IDS.length);
+        for (const text of variants) {
+          expect(text.trim().length).toBeGreaterThan(0);
+          expect(text.length).toBeLessThanOrEqual(160);
+          expect(/[\u0000-\u001F\u007F]/.test(text)).toBe(false);
+        }
       }
     }
+  });
+
+  it('rotates cue variations deterministically from cue.id numeric suffix across all 7 personas', () => {
+    const allCueKeys = [
+      'left_guard_drop',
+      'right_guard_drop',
+      'left_guard_drop_punching',
+      'right_guard_drop_punching',
+      'guard_drop_punching',
+      'left_heavy',
+      'right_heavy',
+      'combo_flurry',
+      'single_shots',
+      'post_combo_head',
+      'static_head',
+      'crossed_feet',
+      'flat_footed',
+      'inactivity_lull',
+      'good_rhythm',
+      'warning_30s',
+      'warning_10s',
+    ] as const;
+
+    for (const persona of VOICE_PERSONA_IDS) {
+      for (const issueKey of allCueKeys) {
+        const make = (id: string): CoachingCue => ({
+          id,
+          category: 'guard',
+          priority: 'high',
+          text: 'Fallback',
+          timestampMs: 1000,
+          issueKey,
+        });
+
+        const v1 = formatCueForPersona(make(`${issueKey}-1`), persona);
+        const v2 = formatCueForPersona(make(`${issueKey}-2`), persona);
+        const v3 = formatCueForPersona(make(`${issueKey}-3`), persona);
+        const v4 = formatCueForPersona(make(`${issueKey}-4`), persona);
+        const v0 = formatCueForPersona(make(`${issueKey}-0`), persona);
+        const vNoNum = formatCueForPersona(make('preview-cue'), persona);
+        const vHuge = formatCueForPersona(
+          make(`${issueKey}-99999999999999999991`),
+          persona,
+        );
+
+        // Deterministic for identical IDs
+        expect(formatCueForPersona(make(`${issueKey}-2`), persona)).toBe(v2);
+        // Rotates cleanly across all 3 pool variations and wraps at -4
+        expect(new Set([v1, v2, v3]).size).toBe(3);
+        expect(v4).toBe(v1);
+        expect(v0).toBe(v1);
+        expect(vNoNum).toBe(v1);
+        expect(vHuge.length).toBeLessThanOrEqual(160);
+      }
+    }
+
+    // Verify side-specific observation phrasing
+    const rightPunchDrop = formatCueForPersona(
+      {
+        id: 'right_guard_drop_punching-1',
+        category: 'guard',
+        priority: 'high',
+        text: 'Fallback',
+        timestampMs: 1000,
+        issueKey: 'right_guard_drop_punching',
+      },
+      'default_male',
+    );
+    expect(rightPunchDrop.toLowerCase()).toContain('right');
+    expect(rightPunchDrop.toLowerCase()).toContain('left');
+
+    const leftHeavy = formatCueForPersona(
+      {
+        id: 'left_heavy-1',
+        category: 'lull',
+        priority: 'medium',
+        text: 'Fallback',
+        timestampMs: 2000,
+        issueKey: 'left_heavy',
+      },
+      'calm_technician',
+    );
+    expect(leftHeavy.toLowerCase()).toContain('left');
+    expect(leftHeavy.toLowerCase()).toContain('right');
   });
 });
 

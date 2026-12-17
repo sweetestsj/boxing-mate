@@ -161,136 +161,641 @@ export const VOICE_PERSONA_LIST: readonly VoicePersonaDefinition[] =
   ]);
 
 const PERSONA_TEMPLATES: Readonly<
-  Record<VoicePersonaId, Readonly<Record<string, string>>>
+  Record<VoicePersonaId, Readonly<Record<string, readonly string[]>>>
 > = Object.freeze({
-  default_male: {
-    warning_30s: '30 seconds! Championship rounds right here—step on the gas!',
-    warning_10s: 'Final 10! Empty the tank—let those hands fly!',
-    left_guard_drop: 'Lead hand high! Protect that chin, champ!',
-    right_guard_drop: 'Right glove glued to the cheek—do not give away the hook!',
-    guard_drop_punching:
+  default_male: Object.freeze({
+    warning_30s: Object.freeze([
+      '30 seconds! Championship rounds right here—step on the gas!',
+      'Thirty left, champ! Turn up the heat and own this finish!',
+      'Half a minute to go! Empty the clip and finish like a champion!',
+    ]),
+    warning_10s: Object.freeze([
+      'Final 10! Empty the tank—let those hands fly!',
+      'Ten seconds left! Bite down and sprint to the bell!',
+      'Last ten, champ! Nonstop punches right through the bell!',
+    ]),
+    left_guard_drop: Object.freeze([
+      'Lead hand high! Protect that chin, champ!',
+      'Your left glove slipped—snap it right back to your cheek!',
+      'Keep that lead hand glued high—do not invite the right!',
+    ]),
+    right_guard_drop: Object.freeze([
+      'Right glove glued to the cheek—do not give away the hook!',
+      'Your right hand drifted low—lock it back on your jaw!',
+      'Protect against the left hook, champ—bring that right back up!',
+    ]),
+    left_guard_drop_punching: Object.freeze([
+      'Your left hand dropped on that right—glue it to your cheek!',
+      'Keep your lead glove anchored on your chin when you fire the cross!',
+      'Do not drop the left while throwing the right—seal that side!',
+    ]),
+    right_guard_drop_punching: Object.freeze([
+      'Your right hand dropped on that left—glue it to your cheek!',
+      'Lock that right glove to your jaw every time you snap the jab!',
+      'Do not drop your right when throwing the left—no free hooks!',
+    ]),
+    guard_drop_punching: Object.freeze([
       'Keep your free hand locked on your chin when you fire!',
-    crossed_feet:
-      'Do not cross your feet, champ! Keep that wide champion base!',
-    flat_footed:
-      'Bounce on the balls of your feet—stay light and explosive!',
-    inactivity_lull: 'Too quiet! Touch them with the double jab and take over!',
-    single_shots:
+      'Anchor the opposite glove to your cheek every time you punch!',
+      'One hand fires, the other protects the jaw—tighten up, champ!',
+    ]),
+    left_heavy: Object.freeze([
+      'All lefts right now—follow your jab with the right cross!',
+      'You are jab-heavy, champ—drop the right hand behind it!',
+      'Stop living on the left alone—let that 1-2 rip!',
+    ]),
+    right_heavy: Object.freeze([
+      'Loading up the right—establish your left jab first!',
+      'Too much right hand—pump that sharp left jab to set it up!',
+      'Touch them with the left jab first before firing the power right!',
+    ]),
+    combo_flurry: Object.freeze([
+      'Crisp 3-punch flurry—now slip off the line!',
+      'Explosive combo, champ! Roll out clean and reset your guard!',
+      'Love that burst! Now angle off before the counter comes!',
+    ]),
+    single_shots: Object.freeze([
       'Stop throwing one at a time—let the 1-2-3 rip with swagger!',
-    static_head: 'Snap and slip! Get your head off that center line!',
-    post_combo_head:
+      'Four single shots in a row—chain your combinations together!',
+      'Do not stop at one punch, champ—follow up in twos and threes!',
+    ]),
+    post_combo_head: Object.freeze([
       'Punch and roll out—do not stand in the pocket admiring it!',
-    good_rhythm:
+      'Slip right after your last punch—get off the center line!',
+      'Make your exit after the combo—never freeze in front!',
+    ]),
+    static_head: Object.freeze([
+      'Snap and slip! Get your head off that center line!',
+      'Your head is sitting still—give them a moving target, champ!',
+      'Add lateral slips between punches—keep them guessing!',
+    ]),
+    crossed_feet: Object.freeze([
+      'Do not cross your feet, champ! Keep that wide champion base!',
+      'Reset your stance—keep shoulder-width balance under your hips!',
+      'Step lead foot first, never let your ankles cross!',
+    ]),
+    flat_footed: Object.freeze([
+      'Bounce on the balls of your feet—stay light and explosive!',
+      'Your feet look planted—wake up your rhythm and cut angles!',
+      'Stay on your toes, champ! Keep your weight spring-loaded!',
+    ]),
+    inactivity_lull: Object.freeze([
+      'Too quiet! Touch them with the double jab and take over!',
+      'Break that lull right now—snap a crisp 1-2 to restart!',
+      'Do not stall out—keep your hands active in the pocket!',
+    ]),
+    good_rhythm: Object.freeze([
       'Lights-out rhythm and razor-sharp guard—keep cooking, champ!',
-  },
-  default_female: {
-    warning_30s: 'Thirty seconds left—raise the tempo and hunt!',
-    warning_10s: 'Ten seconds! Strike fast and finish lethal!',
-    left_guard_drop: 'Snap your left straight back to your cheek—stay tight!',
-    right_guard_drop: 'Lock that right glove to your jaw—zero openings!',
-    guard_drop_punching:
+      'Airtight chin guard and electric output—own this round!',
+      'Sharp pace, clean return to guard—keep pouring it on!',
+    ]),
+  }),
+  default_female: Object.freeze({
+    warning_30s: Object.freeze([
+      'Thirty seconds left—raise the tempo and hunt!',
+      'Half a minute left! Turn up the speed and press forward!',
+      '30 seconds! Sharpen every combination and finish lethal!',
+    ]),
+    warning_10s: Object.freeze([
+      'Ten seconds! Strike fast and finish lethal!',
+      'Final ten! Unload sharp combos straight through the bell!',
+      'Ten seconds left—hands flying, chin tucked, leave nothing!',
+    ]),
+    left_guard_drop: Object.freeze([
+      'Snap your left straight back to your cheek—stay tight!',
+      'Left hand dropped—seal your lead cheek immediately!',
+      'Keep that left glove razor-high—do not expose your jaw!',
+    ]),
+    right_guard_drop: Object.freeze([
+      'Lock that right glove to your jaw—zero openings!',
+      'Your right hand slipped low—glue it back to your temple!',
+      'Protect against the hook—keep your right hand pinned high!',
+    ]),
+    left_guard_drop_punching: Object.freeze([
+      'Your left hand dropped on that right—pin it to your cheek!',
+      'Anchor your left glove tight while driving the right cross!',
+      'Do not drop the lead hand when firing the right—zero leaks!',
+    ]),
+    right_guard_drop_punching: Object.freeze([
+      'Your right hand dropped on that left—lock it to your jaw!',
+      'Glue your right glove to your cheek every time the jab fires!',
+      'Do not leave your jaw open on the jab—right hand stays home!',
+    ]),
+    guard_drop_punching: Object.freeze([
       'Anchor your opposite hand to your cheek every time you strike!',
-    crossed_feet: 'Keep your stance wide—never bring your ankles together!',
-    flat_footed: 'Light on your toes! Cut angles and keep your feet moving!',
-    inactivity_lull: 'Break the pause—whip the jab twice and step in!',
-    single_shots:
+      'One hand fires, one hand guards—zero openings on offense!',
+      'Keep your non-punching glove pinned high through every strike!',
+    ]),
+    left_heavy: Object.freeze([
+      'All lefts right now—snap the right cross behind that jab!',
+      'Too much lead hand—double up and fire the sharp right!',
+      'Stop feeding only the left—chain your right hand right behind it!',
+    ]),
+    right_heavy: Object.freeze([
+      'Loading the right too early—establish your left jab first!',
+      'Too right-hand heavy—stick a crisp left jab to open lanes!',
+      'Lead with the left jab first—set up that right cleanly!',
+    ]),
+    combo_flurry: Object.freeze([
+      'Lethal flurry! Now cut an angle off the center line!',
+      'Sharp 3-punch burst—slip and reset before they counter!',
+      'Fast hands! Now roll off the line and keep your guard high!',
+    ]),
+    single_shots: Object.freeze([
       'Singles are too easy to read—chain your cross and hook behind it!',
-    static_head: 'Slip off the line—make them miss!',
-    post_combo_head:
+      'Stop throwing one-offs—connect two and three-punch combinations!',
+      'Make every entry a combo—follow the jab immediately!',
+    ]),
+    post_combo_head: Object.freeze([
       'Cut the angle right after your combo—never freeze in front!',
-    good_rhythm: 'Deadly speed and airtight guard—keep slicing!',
-  },
-  old_school_cornerman: {
-    warning_30s: 'Thirty seconds, kid! Put your foot on the gas!',
-    warning_10s: 'Ten seconds! Bite down on the mouthpiece and let them go!',
-    left_guard_drop: 'Get that left up, kid! Keep your chin tucked!',
-    right_guard_drop: 'Right hand on the phone! Stop admire-watching!',
-    guard_drop_punching:
+      'Slip immediately after your last punch—deny the counter!',
+      'Punch and vanish off the line—do not linger in range!',
+    ]),
+    static_head: Object.freeze([
+      'Slip off the line—make them miss!',
+      'Your head is staying still—weave and force a miss!',
+      'Move that head between exchanges—never stay centered!',
+    ]),
+    crossed_feet: Object.freeze([
+      'Keep your stance wide—never bring your ankles together!',
+      'Widen your base immediately—do not cross your feet!',
+      'Maintain shoulder-width balance on every lateral step!',
+    ]),
+    flat_footed: Object.freeze([
+      'Light on your toes! Cut angles and keep your feet moving!',
+      'Your feet are stuck—spring off the balls of your feet!',
+      'Stay mobile! Bounce, pivot, and keep your base alive!',
+    ]),
+    inactivity_lull: Object.freeze([
+      'Break the pause—whip the jab twice and step in!',
+      'Too long between exchanges—snap a sharp 1-2 right now!',
+      'Reclaim the pace—flick the jab and restart your combinations!',
+    ]),
+    good_rhythm: Object.freeze([
+      'Deadly speed and airtight guard—keep slicing!',
+      'Razor-sharp combinations and clean defense—keep pressing!',
+      'Crisp output and zero openings—stay relentless!',
+    ]),
+  }),
+  old_school_cornerman: Object.freeze({
+    warning_30s: Object.freeze([
+      'Thirty seconds, kid! Put your foot on the gas!',
+      'Half a minute, kid! Dig deep and take this round!',
+      '30 seconds left, kid! Let those hands go and finish mean!',
+    ]),
+    warning_10s: Object.freeze([
+      'Ten seconds! Bite down on the mouthpiece and let them go!',
+      'Final ten, kid! Empty the bucket right to the bell!',
+      'Ten seconds left! Nonstop combinations—leave it in the ring!',
+    ]),
+    left_guard_drop: Object.freeze([
+      'Get that left up, kid! Keep your chin tucked!',
+      'Your left glove is hanging low, kid—put it back on your cheek!',
+      'Watch that lazy left, kid! Keep it high by your brow!',
+    ]),
+    right_guard_drop: Object.freeze([
+      'Right hand on the phone, kid! Stop admire-watching!',
+      'Pick up your right glove, kid—do not eat a left hook!',
+      'Keep that right hand glued to your jaw, kid!',
+    ]),
+    left_guard_drop_punching: Object.freeze([
+      'Your left dropped while throwing that right, kid—glue it up!',
+      'Keep your lead glove on your chin when you throw the cross, kid!',
+      'Quit dropping the left on your right hand, kid—protect your jaw!',
+    ]),
+    right_guard_drop_punching: Object.freeze([
+      'Your right dropped on that jab, kid—keep it on the phone!',
+      'Quit dropping your right when throwing the left, kid—a hook will flatten you!',
+      'Anchor that right hand to your cheek when you jab, kid!',
+    ]),
+    guard_drop_punching: Object.freeze([
       'Quit dropping your other hand when you punch—a hook will flatten you!',
-    crossed_feet:
-      'Watch your feet, kid! Step lead foot first—do not cross them!',
-    flat_footed:
-      'Quit standing in mud, kid! Stay up on your toes and bounce!',
-    inactivity_lull: 'Quit waiting around—throw hands!',
-    single_shots:
+      'Keep your free glove glued to your jaw when you fire, kid!',
+      'One hand out, one hand home on your chin, kid!',
+    ]),
+    left_heavy: Object.freeze([
+      'All lefts right now, kid—throw the right cross behind that jab!',
+      'You are throwing one-armed, kid—mix that right hand in!',
+      'Stop just jabbing, kid—follow it up with the straight right!',
+    ]),
+    right_heavy: Object.freeze([
+      'Loading up that right hand, kid—stick your left jab first!',
+      'Quit telegraphing the right, kid—pump your left jab first!',
+      'Earn the right hand with your left jab, kid!',
+    ]),
+    combo_flurry: Object.freeze([
+      'There you go, kid—crisp flurry! Now slip off the line!',
+      'Beautiful burst, kid! Roll out clean and tuck that chin!',
+      'Now you are throwing combinations, kid—move your head after!',
+    ]),
+    single_shots: Object.freeze([
       'One punch at a time will not get it done, kid—put three together!',
-    static_head: 'Move that head! You are standing right in front of it!',
-    post_combo_head:
+      'Quit pot-shotting, kid—throw the 1-2-3 in bunches!',
+      'Follow that single shot with a cross and hook, kid!',
+    ]),
+    post_combo_head: Object.freeze([
       'Punch and slip! Stop standing there like a heavy bag after you throw!',
-    good_rhythm: 'Now you are cooking! Keep snapping that jab!',
-  },
-  calm_technician: {
-    warning_30s: 'Thirty seconds remaining. Elevate cadence and own the pocket.',
-    warning_10s: 'Ten seconds left. Crisp combinations, full guard return.',
-    left_guard_drop: 'Left guard is drifting low. Reset to cheekbone height.',
-    right_guard_drop: 'Right hand dropped below chin line. Seal the right side.',
-    guard_drop_punching:
+      'Move your head right after that combo, kid—never admire your work!',
+      'Roll off the center line after your punches, kid!',
+    ]),
+    static_head: Object.freeze([
+      'Move that head! You are standing right in front of it!',
+      'Do not leave your chin on a tee, kid—slip left and right!',
+      'Quit being a stationary target, kid—make them miss!',
+    ]),
+    crossed_feet: Object.freeze([
+      'Watch your feet, kid! Step lead foot first—do not cross them!',
+      'Your ankles got tangled, kid—keep a wide boxing base!',
+      'Never cross your feet, kid—widen up so you stay balanced!',
+    ]),
+    flat_footed: Object.freeze([
+      'Quit standing in mud, kid! Stay up on your toes and bounce!',
+      'Wake your feet up, kid—keep light on the balls of your feet!',
+      'Stop planting your heels, kid! Bounce and cut angles!',
+    ]),
+    inactivity_lull: Object.freeze([
+      'Quit waiting around—throw hands!',
+      'Wake up, kid—snap a double jab and get back to work!',
+      'Too quiet in there, kid—touch them and start punching!',
+    ]),
+    good_rhythm: Object.freeze([
+      'Now you are cooking! Keep snapping that jab!',
+      'That is championship rhythm, kid—keep cooking with tight guard!',
+      'Crisp hands and clean chin protection, kid—keep cooking!',
+    ]),
+  }),
+  calm_technician: Object.freeze({
+    warning_30s: Object.freeze([
+      'Thirty seconds remaining. Elevate cadence and own the pocket.',
+      'Thirty seconds left. Increase combination density and seal exits.',
+      'Half a minute left. Maintain clean mechanics at higher tempo.',
+    ]),
+    warning_10s: Object.freeze([
+      'Ten seconds left. Crisp combinations, full guard return.',
+      'Final ten seconds. High output without sacrificing defensive form.',
+      'Ten seconds remaining. Finish with sharp, disciplined flurries.',
+    ]),
+    left_guard_drop: Object.freeze([
+      'Left guard is drifting low. Reset to cheekbone height.',
+      'Lead glove dropped below target. Return left to your cheekbone.',
+      'Left side exposed. Raise your lead hand to cheekbone level.',
+    ]),
+    right_guard_drop: Object.freeze([
+      'Right hand dropped below chin line. Seal the right side.',
+      'Rear guard is drifting low. Anchor right glove to your jaw.',
+      'Right side open to a lead hook. Reset to cheekbone height.',
+    ]),
+    left_guard_drop_punching: Object.freeze([
+      'Left guard dropped during your right cross. Seal your lead cheek.',
+      'Non-punching left drifted low on extension. Lock it to your jaw.',
+      'Keep your lead glove fixed at cheekbone height as the right fires.',
+    ]),
+    right_guard_drop_punching: Object.freeze([
+      'Right guard dropped on that left jab. Seal your rear cheek.',
+      'Keep your right glove pinned to your jaw as the lead extends.',
+      'Prevent the counter hook—anchor your right hand while jabbing.',
+    ]),
+    guard_drop_punching: Object.freeze([
       'Non-punching guard is dropping during extensions. Seal your opposite cheek.',
-    crossed_feet:
-      'Base narrowed. Widen to shoulder width and preserve your stance.',
-    flat_footed:
-      'Feet are planted. Re-engage ankle bounce and lateral pivots.',
-    inactivity_lull: 'Output paused. Re-establish range with a probing jab.',
-    single_shots:
+      'Maintain opposite-hand chin coverage throughout every punch extension.',
+      'Return and anchor the idle glove to cheekbone height when firing.',
+    ]),
+    left_heavy: Object.freeze([
+      'Left-heavy ratio detected. Follow your jab with the right cross.',
+      'Output skewed to the lead side. Chain the rear straight behind it.',
+      'Balance your attack—pair that active left jab with the right.',
+    ]),
+    right_heavy: Object.freeze([
+      'Right-heavy output detected. Establish your left jab first.',
+      'Over-relying on the rear hand. Measure range with the left jab.',
+      'Set up your right hand by pumping crisp left jabs first.',
+    ]),
+    combo_flurry: Object.freeze([
+      'Clean 3-punch sequence. Exit off the center line immediately.',
+      'Well-connected combination. Add a defensive slip on retraction.',
+      'Strong multi-punch rhythm. Pivot out and reset your guard.',
+    ]),
+    single_shots: Object.freeze([
       'Single-shot pattern detected. Link two to three punches per entry.',
-    static_head: 'Head is static on the center line. Add a slip on exit.',
-    post_combo_head:
+      'Isolated punches are predictable. Chain a cross and hook behind the jab.',
+      'Extend exchanges to two or three connected punches.',
+    ]),
+    post_combo_head: Object.freeze([
       'Static center-line exit after punching. Add a sharp slip on retraction.',
-    good_rhythm: 'Composed pace, clean mechanics, and disciplined guard.',
-  },
-  drill_sergeant: {
-    warning_30s: '30 seconds on the clock! Pick it up NOW—no coasting!',
-    warning_10s: '10 seconds! All out! Give me everything you have left!',
-    left_guard_drop: 'Hands UP! Get that left glove back on your chin NOW!',
-    right_guard_drop: 'Right hand HIGH! Stop dropping your guard!',
-    guard_drop_punching:
+      'Head remained centered after your exchange. Angle off immediately.',
+      'Complete each combination with a defensive head slot shift.',
+    ]),
+    static_head: Object.freeze([
+      'Head is static on the center line. Add a slip on exit.',
+      'Minimal head variance detected. Change slots between bursts.',
+      'Avoid holding a fixed head position—mix slips and subtle weaves.',
+    ]),
+    crossed_feet: Object.freeze([
+      'Base narrowed. Widen to shoulder width and preserve your stance.',
+      'Ankles crossed during lateral motion. Step lead foot first.',
+      'Restore shoulder-width stance geometry to maintain balance.',
+    ]),
+    flat_footed: Object.freeze([
+      'Feet are planted. Re-engage ankle bounce and lateral pivots.',
+      'Mobility dropped. Lighten your weight onto the balls of your feet.',
+      'Avoid stationary heels—maintain rhythmic footwork spacing.',
+    ]),
+    inactivity_lull: Object.freeze([
+      'Output paused. Re-establish range with a probing jab.',
+      'Extended lull detected. Restart offense with a crisp 1-2.',
+      'Resume active cadence—flick the jab and reclaim range.',
+    ]),
+    good_rhythm: Object.freeze([
+      'Composed pace, clean mechanics, and disciplined guard.',
+      'Strong rotational balance, active rhythm, and tight guard.',
+      'High output paired with sound defensive geometry. Maintain.',
+    ]),
+  }),
+  drill_sergeant: Object.freeze({
+    warning_30s: Object.freeze([
+      '30 seconds on the clock! Pick it up NOW—no coasting!',
+      'Thirty seconds! Double the work rate—MOVE!',
+      'Half a minute left! Dig in and sprint through the finish!',
+    ]),
+    warning_10s: Object.freeze([
+      '10 seconds! All out! Give me everything you have left!',
+      'Ten seconds! Nonstop punches—do NOT slow down!',
+      'Final ten! Burn the clock out—HANDS FLYING!',
+    ]),
+    left_guard_drop: Object.freeze([
+      'Hands UP! Get that left glove back on your chin NOW!',
+      'Your left hand is sagging! Snap it HIGH immediately!',
+      'Fix that left guard NOW—protect your chin!',
+    ]),
+    right_guard_drop: Object.freeze([
+      'Right hand HIGH! Stop dropping your guard!',
+      'Your right hand fell! Lock it onto your jaw NOW!',
+      'Glue that right glove to your cheek—NO SLACK!',
+    ]),
+    left_guard_drop_punching: Object.freeze([
+      'Your left hand dropped on that right! Keep it LOCKED!',
+      'Do NOT drop the left when you fire the right—CHIN COVERED!',
+      'Anchor that left glove to your jaw while throwing the cross!',
+    ]),
+    right_guard_drop_punching: Object.freeze([
+      'Your right hand dropped on that left! Glue it to your cheek!',
+      'Lock that right glove to your jaw when you jab—NOW!',
+      'Stop dropping your right on the jab—ZERO OPENINGS!',
+    ]),
+    guard_drop_punching: Object.freeze([
       'Lock that idle hand to your jaw! Do not telegraph!',
-    crossed_feet: 'Do NOT cross your feet! Reset your base RIGHT NOW!',
-    flat_footed: 'Wake those feet up! Up on your toes—MOVE!',
-    inactivity_lull: 'Why did you stop?! Double jab—MOVE!',
-    single_shots: 'One punch is lazy! Throw three-punch bursts—GO!',
-    static_head: 'Head off the line! You are a sitting target!',
-    post_combo_head: 'Punch and MOVE YOUR HEAD! Do not stand there!',
-    good_rhythm: 'Outstanding output! Keep that guard locked and drive!',
-  },
-  zen_counterpuncher: {
-    warning_30s: 'Thirty seconds. Breathe deep and pick up your flow.',
-    warning_10s: 'Final ten. Stay loose, snap sharp, finish clean.',
-    left_guard_drop: 'Float your left hand softly back to your cheek.',
-    right_guard_drop: 'Keep your right glove resting home on your jaw.',
-    guard_drop_punching:
+      'Keep your opposite glove glued to your chin every punch!',
+      'One strikes, one guards—NO DROPPED HANDS!',
+    ]),
+    left_heavy: Object.freeze([
+      'All lefts right now—fire that right cross behind it NOW!',
+      'You have two hands! Follow your jab with the right!',
+      'Stop coasting on the left—launch the 1-2!',
+    ]),
+    right_heavy: Object.freeze([
+      'Loading up the right! Snap your left jab FIRST!',
+      'Quit throwing naked rights—set it up with the LEFT JAB!',
+      'Pump that left jab first—DISCIPLINE!',
+    ]),
+    combo_flurry: Object.freeze([
+      'Three-punch burst—GOOD! Now slip off that line!',
+      'Strong flurry! Move your head on exit—NO FREE SHOTS!',
+      'Keep those combinations coming and ROLL OUT!',
+    ]),
+    single_shots: Object.freeze([
+      'One punch is lazy! Throw three-punch bursts—GO!',
+      'Stop throwing singles! Chain the 1-2-3 RIGHT NOW!',
+      'Four single shots is unacceptable—PUT THEM TOGETHER!',
+    ]),
+    post_combo_head: Object.freeze([
+      'Punch and MOVE YOUR HEAD! Do not stand there!',
+      'You froze after the combo! SLIP OFF THE LINE!',
+      'Exit immediately after your last punch—NEVER STARE!',
+    ]),
+    static_head: Object.freeze([
+      'Head off the line! You are a sitting target!',
+      'MOVE YOUR HEAD! Stop keeping your chin in one spot!',
+      'Slip and weave—make them miss!',
+    ]),
+    crossed_feet: Object.freeze([
+      'Do NOT cross your feet! Reset your base RIGHT NOW!',
+      'Widen your stance! Keep both feet under you!',
+      'Fix your footwork—NEVER let your ankles cross!',
+    ]),
+    flat_footed: Object.freeze([
+      'Wake those feet up! Up on your toes—MOVE!',
+      'You are flat-footed! Bounce and cut angles NOW!',
+      'Get off your heels! Light feet, sharp pivots!',
+    ]),
+    inactivity_lull: Object.freeze([
+      'Why did you stop?! Double jab—MOVE!',
+      'Zero coasting! Break the silence with a 1-2 NOW!',
+      'Hands UP and WORK—break that lull immediately!',
+    ]),
+    good_rhythm: Object.freeze([
+      'Outstanding output! Keep that guard locked and drive!',
+      'Relentless pace and iron guard—STAY ON IT!',
+      'That is the standard! High volume, tight defense—DRIVE!',
+    ]),
+  }),
+  zen_counterpuncher: Object.freeze({
+    warning_30s: Object.freeze([
+      'Thirty seconds. Breathe deep and pick up your flow.',
+      'Half a minute left. Stay relaxed and elevate your cadence.',
+      'Thirty seconds remaining. Let smooth combinations glide.',
+    ]),
+    warning_10s: Object.freeze([
+      'Final ten. Stay loose, snap sharp, finish clean.',
+      'Ten seconds. Loose shoulders, fast hands, clean finish.',
+      'Last ten seconds. Flow straight through the bell.',
+    ]),
+    left_guard_drop: Object.freeze([
+      'Float your left hand softly back to your cheek.',
+      'Let your lead glove settle gently home at eye level.',
+      'Relax and bring your left hand high to protect your jaw.',
+    ]),
+    right_guard_drop: Object.freeze([
+      'Keep your right glove resting home on your jaw.',
+      'Let your right hand return effortlessly to your cheek.',
+      'Stay balanced—keep that rear glove resting on your temple.',
+    ]),
+    left_guard_drop_punching: Object.freeze([
+      'Keep your left resting home while the right hand glides out.',
+      'Let the right extend smoothly without dropping your left guard.',
+      'Anchor your lead hand softly at your cheek on every cross.',
+    ]),
+    right_guard_drop_punching: Object.freeze([
+      'Keep your right hand resting home as the left jab flows.',
+      'Let your jab snap freely while your right seals your jaw.',
+      'Stay balanced—rear glove stays glued as the lead reaches out.',
+    ]),
+    guard_drop_punching: Object.freeze([
       'Stay balanced—keep your rear hand home while the lead flows.',
-    crossed_feet:
-      'Stay grounded—keep your stance wide and balanced as you glide.',
-    flat_footed:
-      'Float on the balls of your feet—let every step flow smoothly.',
-    inactivity_lull: 'Find your rhythm again—flick a relaxed probe jab.',
-    single_shots: 'Let the hands flow in twos and threes—stay loose.',
-    static_head: 'Slip off center like water—do not stay where you threw.',
-    post_combo_head:
+      'Anchor the non-punching hand gently to your chin on every strike.',
+      'Effortless offense always keeps one hand home on guard.',
+    ]),
+    left_heavy: Object.freeze([
+      'All lefts right now—let the right cross flow behind your jab.',
+      'Balance the rhythm—pair that smooth left with a relaxed right.',
+      'Follow the lead jab with the rear straight in one breath.',
+    ]),
+    right_heavy: Object.freeze([
+      'Too eager with the right—touch lightly with the left jab first.',
+      'Let a crisp left jab open the door before the right arrives.',
+      'Breathe and establish the left jab to set up your counter.',
+    ]),
+    combo_flurry: Object.freeze([
+      'Smooth 3-punch flurry—now glide off the center line.',
+      'Effortless combination. Exhale and slip clean off angle.',
+      'Clean flow! Let your head drift off center right after.',
+    ]),
+    single_shots: Object.freeze([
+      'Let the hands flow in twos and threes—stay loose.',
+      'Connect your strikes seamlessly—follow one with two more.',
+      'Avoid pausing after one punch; chain a smooth 1-2-3.',
+    ]),
+    post_combo_head: Object.freeze([
       'Exhale and glide off the line right after every exchange.',
-    good_rhythm: 'Effortless flow, smooth exits, and clean guard.',
-  },
-  custom: {
-    warning_30s: '30 seconds left! Pick up the pace!',
-    warning_10s: '10 seconds! Finish strong!',
-    left_guard_drop: 'Left hand up! Protect your chin.',
-    right_guard_drop: 'Right hand up! Keep your guard tight.',
-    guard_drop_punching:
+      'Never pause on center after punching—slip like water.',
+      'Complete each burst with a relaxed head roll off angle.',
+    ]),
+    static_head: Object.freeze([
+      'Slip off center like water—do not stay where you threw.',
+      'Let your head sway naturally between exchanges.',
+      'Stay elusive—move smoothly off the center line.',
+    ]),
+    crossed_feet: Object.freeze([
+      'Stay grounded—keep your stance wide and balanced as you glide.',
+      'Keep space between your feet so every pivot feels effortless.',
+      'Avoid crossing your ankles—step cleanly in your stance.',
+    ]),
+    flat_footed: Object.freeze([
+      'Float on the balls of your feet—let every step flow smoothly.',
+      'Release the tension in your heels and bounce lightly.',
+      'Stay buoyant on your toes so angles open naturally.',
+    ]),
+    inactivity_lull: Object.freeze([
+      'Find your rhythm again—flick a relaxed probe jab.',
+      'Breathe and restart your cadence with a loose double jab.',
+      'Break the quiet gently—tap the jab and flow forward.',
+    ]),
+    good_rhythm: Object.freeze([
+      'Effortless flow, smooth exits, and clean guard.',
+      'Relaxed speed, poised stance, and tight chin defense.',
+      'Clean rhythm and crisp balance—stay in the pocket.',
+    ]),
+  }),
+  custom: Object.freeze({
+    warning_30s: Object.freeze([
+      '30 seconds left! Pick up the pace!',
+      'Thirty seconds remaining—step up your output!',
+      'Half a minute left! Keep your combinations sharp!',
+    ]),
+    warning_10s: Object.freeze([
+      '10 seconds! Finish strong!',
+      'Ten seconds left—push the pace to the bell!',
+      'Final ten seconds! Nonstop hands, tight guard!',
+    ]),
+    left_guard_drop: Object.freeze([
+      'Left hand up! Protect your chin.',
+      'Your left glove dropped—bring it back to cheekbone height.',
+      'Keep your lead hand high to block counter rights!',
+    ]),
+    right_guard_drop: Object.freeze([
+      'Right hand up! Keep your guard tight.',
+      'Your right hand dropped—glue it back to your cheek!',
+      'Raise your right glove to protect against the left hook!',
+    ]),
+    left_guard_drop_punching: Object.freeze([
+      'Keep your left hand tight on your chin while throwing the right!',
+      'Do not drop your lead hand when you throw the right cross!',
+      'Anchor your left glove to your jaw on every right punch!',
+    ]),
+    right_guard_drop_punching: Object.freeze([
+      'Keep your right hand glued to your cheek when throwing the left!',
+      'Do not drop your rear hand while firing your left jab!',
+      'Anchor your right glove high whenever your left hand extends!',
+    ]),
+    guard_drop_punching: Object.freeze([
       'Keep your opposite hand up to protect your chin while punching.',
-    crossed_feet:
+      'Anchor your free hand to your cheek on every punch.',
+      'Never drop your guard hand while throwing with the other!',
+    ]),
+    left_heavy: Object.freeze([
+      'Mix in your right hand—follow that left jab with a crisp cross!',
+      'Too many lefts in a row—add the straight right behind it!',
+      'Balance your offense by throwing the right cross after your jab!',
+    ]),
+    right_heavy: Object.freeze([
+      'Set up your right hand—snap your left jab first!',
+      'Too right-hand heavy—stick the left jab before firing power!',
+      'Pump your left jab first instead of loading up the right!',
+    ]),
+    combo_flurry: Object.freeze([
+      'Nice 3-punch flurry—move your head off the line now!',
+      'Great combination! Slip or angle out right after throwing.',
+      'Clean multi-punch flurry—reset your guard and keep moving!',
+    ]),
+    single_shots: Object.freeze([
+      'Chain your punches—follow the jab with combinations!',
+      'Stop throwing one at a time—connect twos and threes!',
+      'Follow your single shots with a cross and hook!',
+    ]),
+    post_combo_head: Object.freeze([
+      'Slip off the center line immediately after every combo.',
+      'Move your head right after your last punch—do not freeze!',
+      'Exit off angle after punching so you avoid counters.',
+    ]),
+    static_head: Object.freeze([
+      'Move your head off the center line!',
+      'Add head slips between punches—stay hard to hit!',
+      'Do not keep your head stationary on the center line!',
+    ]),
+    crossed_feet: Object.freeze([
       'Do not cross your feet—keep a shoulder-width boxing stance!',
-    flat_footed: 'Stay light on the balls of your feet and keep moving!',
-    inactivity_lull: 'Keep working—snap your jab!',
-    single_shots: 'Chain your punches—follow the jab with combinations!',
-    static_head: 'Move your head off the center line!',
-    post_combo_head: 'Slip off the center line immediately after every combo.',
-    good_rhythm: 'Great pace and guard discipline—keep it up!',
-  },
+      'Widen your base—never bring your ankles crossed together!',
+      'Step cleanly without crossing your feet!',
+    ]),
+    flat_footed: Object.freeze([
+      'Stay light on the balls of your feet and keep moving!',
+      'Bounce lightly on your toes—do not stay flat-footed!',
+      'Keep your feet active and pivot between exchanges!',
+    ]),
+    inactivity_lull: Object.freeze([
+      'Keep working—snap your jab!',
+      'Break the lull—throw a crisp 1-2 to reset your pace!',
+      'Stay busy—touch them with a double jab!',
+    ]),
+    good_rhythm: Object.freeze([
+      'Great pace and guard discipline—keep it up!',
+      'Sharp combinations and tight defense—stay steady!',
+      'Clean rhythm and high guard—keep working!',
+    ]),
+  }),
 });
 
+function selectVariationIndex(cueId: string, poolLength: number): number {
+  if (poolLength <= 1 || typeof cueId !== 'string') {
+    return 0;
+  }
+  const match = /(\d+)$/.exec(cueId);
+  if (!match) {
+    return 0;
+  }
+  const digits = match[1];
+  if (/^0+$/.test(digits)) {
+    return 0;
+  }
+  let valueMod = 0;
+  for (let i = 0; i < digits.length; i += 1) {
+    valueMod = (valueMod * 10 + (digits.charCodeAt(i) - 48)) % poolLength;
+  }
+  return (valueMod + poolLength - 1) % poolLength;
+}
+
 /**
- * Formats a coaching cue into persona-tailored spoken text.
+ * Formats a coaching cue into persona-tailored spoken text with deterministic
+ * variation selected from `cue.id`'s numeric suffix.
  * Falls back cleanly to `cue.text` if no specific template matches `issueKey`.
  */
 export function formatCueForPersona(
@@ -307,7 +812,11 @@ export function formatCueForPersona(
     cue.issueKey &&
     Object.prototype.hasOwnProperty.call(templates, cue.issueKey)
   ) {
-    return templates[cue.issueKey];
+    const pool = templates[cue.issueKey];
+    if (Array.isArray(pool) && pool.length > 0) {
+      const idx = selectVariationIndex(cue.id, pool.length);
+      return pool[idx];
+    }
   }
   return cue.text;
 }

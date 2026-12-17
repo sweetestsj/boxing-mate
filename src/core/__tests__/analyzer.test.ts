@@ -623,7 +623,10 @@ describe('BoxingAnalyzer', () => {
     const punchDropCues = analyzer.processFrame(rightDropFrame(1600));
     expect(
       punchDropCues.some(
-        (c) => c.category === 'guard' && c.issueKey === 'guard_drop_punching',
+        (c) =>
+          c.category === 'guard' &&
+          c.issueKey === 'right_guard_drop_punching' &&
+          c.text.toLowerCase().includes('right hand dropped'),
       ),
     ).toBe(true);
 
@@ -1121,5 +1124,205 @@ describe('BoxingAnalyzer', () => {
     expect(telemetry.flatFootedCount).toBe(0);
     expect(telemetry.detectedStance).toBe('unknown');
     expect(telemetry.keyMoments?.some((m) => m.type === 'footwork')).toBe(false);
+  });
+
+  it('calibrates guardThresholdY for realistic MediaPipe wrist-at-palm anatomy without false guard drops while catching chest/waist drops', () => {
+    const analyzer = new BoxingAnalyzer({
+      roundDurationSeconds: 60,
+      guardDropDebounceMs: 450,
+    });
+
+    // Nose at y=0.28, shoulder at y=0.40, shoulderWidth=0.25 -> chinY=0.334, threshold = max(0.394, 0.44) = 0.44.
+    // Realistic high guard: knuckles at cheek means wrists (base of palm) sit around y=0.425 (slightly below shoulder line, < 0.44).
+    for (let t = 0; t <= 2000; t += 200) {
+      const cues = analyzer.processFrame(
+        makeGuardFrame(t, {
+          [POSE_LANDMARK.LEFT_WRIST]: { x: 0.56, y: 0.425, z: -0.09, visibility: 1 },
+          [POSE_LANDMARK.RIGHT_WRIST]: { x: 0.44, y: 0.425, z: -0.09, visibility: 1 },
+        }),
+      );
+      expect(cues.some((c) => c.category === 'guard')).toBe(false);
+    }
+    expect(analyzer.getTelemetry(2000).guardDropCount).toBe(0);
+    expect(analyzer.getTelemetry(2000).guardDisciplinePercent).toBe(100);
+
+    // Real chest-level drop (y=0.49 > 0.44) sustained >= 450ms triggers left_guard_drop
+    const chestDrop = (ts: number) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.58, y: 0.49, z: -0.04, visibility: 1 },
+      });
+    expect(analyzer.processFrame(chestDrop(2200)).some((c) => c.category === 'guard')).toBe(false);
+    expect(analyzer.processFrame(chestDrop(2500)).some((c) => c.category === 'guard')).toBe(false);
+    const dropCues = analyzer.processFrame(chestDrop(2700));
+    expect(
+      dropCues.some(
+        (c) => c.category === 'guard' && c.issueKey === 'left_guard_drop',
+      ),
+    ).toBe(true);
+    expect(analyzer.getTelemetry(2700).leftGuardDropCount).toBe(1);
+  });
+
+  it('detects front-facing camera straight (-z) punches and hooks with retraction hysteresis preventing double-counts', () => {
+    const analyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    analyzer.processFrame(makeGuardFrame(0));
+
+    // 1. Foreshortened front-facing left straight toward camera (reachRatio=0.99 < 1.05, wrist.z=-0.24 < -0.045, forwardZSpeed=6.0 >= 1.2)
+    const frontStraight = (ts: number, z = -0.24) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.LEFT_ELBOW]: { x: 0.61, y: 0.38, z: -0.13, visibility: 1 },
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.58, y: 0.36, z, visibility: 1 },
+      });
+
+    analyzer.processFrame(frontStraight(100, -0.24));
+    expect(analyzer.getTelemetry(100).leftPunches).toBe(1);
+
+    // Hold extended + slight forward jitter + halfway retraction (elbow & wrist halfway back, still < -0.10*SW) -> must NOT double-count
+    analyzer.processFrame(frontStraight(150, -0.26));
+    analyzer.processFrame(frontStraight(350, -0.24));
+    analyzer.processFrame(
+      makeGuardFrame(550, {
+        [POSE_LANDMARK.LEFT_ELBOW]: { x: 0.61, y: 0.38, z: -0.06, visibility: 1 },
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.58, y: 0.36, z: -0.12, visibility: 1 },
+      }),
+    );
+    analyzer.processFrame(frontStraight(600, -0.25));
+    expect(analyzer.getTelemetry(600).leftPunches).toBe(1);
+
+    // Retract fully back to guard, then throw a 2nd front-facing straight
+    analyzer.processFrame(makeGuardFrame(800));
+    analyzer.processFrame(frontStraight(900, -0.24));
+    expect(analyzer.getTelemetry(900).leftPunches).toBe(2);
+    analyzer.processFrame(makeGuardFrame(1100));
+
+    // 2. Front-facing right hook (reachRatio=0.84 <= 0.90, elbowAngleDeg ~ 114 >= 100, wrist.z=-0.21 < -0.045)
+    const frontHook = (ts: number, z = -0.21) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.RIGHT_ELBOW]: { x: 0.31, y: 0.40, z: -0.10, visibility: 1 },
+        [POSE_LANDMARK.RIGHT_WRIST]: { x: 0.38, y: 0.39, z, visibility: 1 },
+      });
+
+    analyzer.processFrame(frontHook(1200, -0.21));
+    expect(analyzer.getTelemetry(1200).rightPunches).toBe(1);
+
+    // Hold hook extended (even though reachRatio <= 0.90) with slight forward jitter -> must NOT double-count
+    analyzer.processFrame(frontHook(1250, -0.23));
+    analyzer.processFrame(frontHook(1450, -0.21));
+    expect(analyzer.getTelemetry(1450).rightPunches).toBe(1);
+
+    // Retract z past -0.10*shoulderWidth (-0.025) -> resets hysteresis so next hook counts
+    analyzer.processFrame(frontHook(1600, -0.02));
+    analyzer.processFrame(frontHook(1700, -0.22));
+    expect(analyzer.getTelemetry(1700).rightPunches).toBe(2);
+    analyzer.processFrame(makeGuardFrame(1900));
+
+    // 3. Slow forward drift (< 1.2 * shoulderWidth/s) must NOT count
+    analyzer.processFrame(makeGuardFrame(2000));
+    analyzer.processFrame(frontStraight(3000, -0.20)); // dz=0.11 over 1s -> 0.44 * SW/s < 1.2
+    expect(analyzer.getTelemetry(3000).totalPunches).toBe(4);
+
+    // 4. Classic lateral punch with wrist.z=0 stays extended while held out with lateral jitter
+    const lateralZeroZ = (ts: number, x = 0.94) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.LEFT_ELBOW]: { x: 0.78, y: 0.36, z: 0, visibility: 1 },
+        [POSE_LANDMARK.LEFT_WRIST]: { x, y: 0.32, z: 0, visibility: 1 },
+      });
+    analyzer.processFrame(makeGuardFrame(3200));
+    analyzer.processFrame(lateralZeroZ(3300, 0.92));
+    expect(analyzer.getTelemetry(3300).leftPunches).toBe(3);
+    analyzer.processFrame(lateralZeroZ(3350, 0.97));
+    expect(analyzer.getTelemetry(3350).leftPunches).toBe(3);
+  });
+
+  it('emits left_guard_drop_punching, left_heavy/right_heavy hand imbalance, and combo_flurry praise cues', () => {
+    const analyzer = new BoxingAnalyzer({
+      roundDurationSeconds: 60,
+      guardDropDebounceMs: 450,
+    });
+    analyzer.processFrame(makeGuardFrame(0));
+
+    // 1. Left hand drops while throwing right cross -> left_guard_drop_punching
+    analyzer.processFrame(makeGuardFrame(200));
+    analyzer.processFrame(extendRightCross(300));
+    const leftDrop = (ts: number) =>
+      makeGuardFrame(ts, {
+        [POSE_LANDMARK.LEFT_WRIST]: { x: 0.62, y: 0.58, z: 0, visibility: 1 },
+      });
+    analyzer.processFrame(leftDrop(400));
+    analyzer.processFrame(leftDrop(700));
+    const leftPunchDropCues = analyzer.processFrame(leftDrop(900));
+    expect(
+      leftPunchDropCues.some(
+        (c) =>
+          c.category === 'guard' &&
+          c.issueKey === 'left_guard_drop_punching' &&
+          c.text.toLowerCase().includes('left hand dropped'),
+      ),
+    ).toBe(true);
+
+    // Recover and reset for hand imbalance + combo_flurry test
+    const comboAnalyzer = new BoxingAnalyzer({ roundDurationSeconds: 60 });
+    comboAnalyzer.processFrame(makeGuardFrame(0));
+
+    const throwPunch = (ts: number, side: 'left' | 'right') => {
+      comboAnalyzer.processFrame(makeGuardFrame(ts - 100));
+      const cues = comboAnalyzer.processFrame(
+        side === 'left' ? extendLeftJab(ts) : extendRightCross(ts),
+      );
+      comboAnalyzer.processFrame(makeGuardFrame(ts + 120));
+      return cues;
+    };
+
+    // 5 left jabs (< 6 total) -> no left_heavy yet
+    for (let i = 0; i < 5; i += 1) {
+      const cues = throwPunch(1000 + i * 1100, 'left');
+      expect(cues.some((c) => c.issueKey === 'left_heavy')).toBe(false);
+    }
+
+    // 6th left jab -> 6/6 = 100% >= 80% -> emits left_heavy (medium priority, lull category)
+    const sixthCues = throwPunch(6500, 'left');
+    expect(
+      sixthCues.some(
+        (c) =>
+          c.issueKey === 'left_heavy' &&
+          c.category === 'lull' &&
+          c.priority === 'medium',
+      ),
+    ).toBe(true);
+
+    // Mix in 2 right crosses (last 8 = 6L/2R = 75% < 80%) -> clears left_heavy
+    throwPunch(7600, 'right');
+    const balancedCues = throwPunch(8700, 'right');
+    expect(balancedCues.some((c) => c.issueKey === 'left_heavy')).toBe(false);
+
+    // 3-punch flurry within <=900ms (9800, 10150, 10500) -> combo_flurry fires on exact 3rd punch frame
+    const p1Cues = throwPunch(9800, 'left');
+    const p2Cues = throwPunch(10_150, 'right');
+    expect(p1Cues.some((c) => c.issueKey === 'combo_flurry')).toBe(false);
+    expect(p2Cues.some((c) => c.issueKey === 'combo_flurry')).toBe(false);
+    const p3Cues = throwPunch(10_500, 'left');
+    expect(
+      p3Cues.some(
+        (c) =>
+          c.issueKey === 'combo_flurry' &&
+          c.category === 'positive' &&
+          c.priority === 'medium',
+      ),
+    ).toBe(true);
+    // Non-punch frame after flurry does not re-emit combo_flurry
+    expect(
+      comboAnalyzer.processFrame(makeGuardFrame(10_750)).some(
+        (c) => c.issueKey === 'combo_flurry',
+      ),
+    ).toBe(false);
+
+    // Right-heavy imbalance (throw 6 consecutive rights -> last 8 has >= 7R? Let's throw 7 rights so 7/8 = 87.5% -> right_heavy)
+    let sawRightHeavy = false;
+    for (let i = 0; i < 7; i += 1) {
+      const cues = throwPunch(11_800 + i * 1100, 'right');
+      if (cues.some((c) => c.issueKey === 'right_heavy' && c.category === 'lull')) {
+        sawRightHeavy = true;
+      }
+    }
+    expect(sawRightHeavy).toBe(true);
   });
 });
