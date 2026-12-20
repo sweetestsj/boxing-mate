@@ -41,6 +41,20 @@ tailscale funnel --bg --set-path /boxingmate 5852
 
 > Note: Pass `boxing-mate-web-dev` (or `boxing-mate-api-dev boxing-mate-web-dev`) with `--profile dev` so Docker Compose starts only the `dev` profile services via `depends_on` without starting the default `boxing-mate` production service on the same host port `5852`.
 
+### Auto-Deploy on Mac mini (launchd + Colima)
+
+Install a per-user `launchd` LaunchAgent (`com.boxing-mate.autodeploy`) that polls `origin/main` every 60 seconds, skips cleanly if Colima/Docker isn't ready yet or another build holds the lock, and runs `git pull --ff-only origin main` + `docker compose up -d --build --force-recreate` whenever `origin/main` advances:
+
+```bash
+cd ~/projects/boxing-mate && git pull && bash scripts/install-mac-autodeploy.sh
+```
+
+- Logs to `~/Library/Logs/boxing-mate-autodeploy.log` (plist at `~/Library/LaunchAgents/com.boxing-mate.autodeploy.plist`).
+- To remove the LaunchAgent cleanly:
+  ```bash
+  bash ~/projects/boxing-mate/scripts/install-mac-autodeploy.sh --uninstall
+  ```
+
 ## Native Development (Without Docker)
 
 ```bash
