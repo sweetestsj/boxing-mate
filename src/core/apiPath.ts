@@ -1,4 +1,4 @@
-export const DEFAULT_APP_BASE_URL = '/boxing-mate/';
+export const DEFAULT_APP_BASE_URL = '/boxingmate/';
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const WHITESPACE_RE = /\s/;
@@ -57,7 +57,7 @@ function splitPathAndSuffix(rawPath: string): { pathPart: string; suffix: string
 /**
  * Pure, DOM-free base URL normalizer returning `'/'` or `'/<prefix>/'`.
  * Rejects schemes (`:`), encoded tokens (`%`), backslashes, whitespace, control chars,
- * `..`/`.` segments, and non-matching segments, falling back to `'/boxing-mate/'`.
+ * `..`/`.` segments, and non-matching segments, falling back to `'/boxingmate/'`.
  */
 export function normalizeBaseUrl(baseUrl?: string): string {
   if (typeof baseUrl !== 'string') {

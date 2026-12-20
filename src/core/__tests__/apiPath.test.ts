@@ -7,66 +7,66 @@ import {
 
 describe('apiPath (normalizeBaseUrl & resolveAppPath)', () => {
   it('normalizes base URLs with leading and trailing slashes and handles root "/"', () => {
-    expect(DEFAULT_APP_BASE_URL).toBe('/boxing-mate/');
-    expect(normalizeBaseUrl()).toBe('/boxing-mate/');
-    expect(normalizeBaseUrl('')).toBe('/boxing-mate/');
-    expect(normalizeBaseUrl('   ')).toBe('/boxing-mate/');
+    expect(DEFAULT_APP_BASE_URL).toBe('/boxingmate/');
+    expect(normalizeBaseUrl()).toBe('/boxingmate/');
+    expect(normalizeBaseUrl('')).toBe('/boxingmate/');
+    expect(normalizeBaseUrl('   ')).toBe('/boxingmate/');
     expect(normalizeBaseUrl('/')).toBe('/');
-    expect(normalizeBaseUrl('/boxing-mate')).toBe('/boxing-mate/');
-    expect(normalizeBaseUrl('boxing-mate')).toBe('/boxing-mate/');
-    expect(normalizeBaseUrl('boxing-mate/')).toBe('/boxing-mate/');
-    expect(normalizeBaseUrl(' /apps/boxing-mate ')).toBe('/apps/boxing-mate/');
+    expect(normalizeBaseUrl('/boxingmate')).toBe('/boxingmate/');
+    expect(normalizeBaseUrl('boxingmate')).toBe('/boxingmate/');
+    expect(normalizeBaseUrl('boxingmate/')).toBe('/boxingmate/');
+    expect(normalizeBaseUrl(' /apps/boxingmate ')).toBe('/apps/boxingmate/');
     expect(normalizeBaseUrl('/boxing_mate-v1.0')).toBe('/boxing_mate-v1.0/');
   });
 
-  it('rejects unsafe or malformed base URLs (schemes, ":", "%", traversal, invalid segment chars) back to /boxing-mate/', () => {
+  it('rejects unsafe or malformed base URLs (schemes, ":", "%", traversal, invalid segment chars) back to /boxingmate/', () => {
     for (const unsafe of [
       'javascript:alert(1)',
       'data:text/html,<script>alert(1)</script>',
-      'http://evil.com/boxing-mate',
-      'https://evil.example.com/boxing-mate',
+      'http://evil.com/boxingmate',
+      'https://evil.example.com/boxingmate',
       'https:evil',
       '//evil.example.com',
       '///',
-      '/boxing-mate//',
-      '/boxing-mate/..',
-      '/boxing-mate/.',
-      '/boxing-mate/../other',
-      '/boxing-mate/%2e%2e',
-      '/boxing-mate/..%2fsecret',
-      '/boxing-mate/foo%20bar',
-      '/boxing-mate/./sub',
-      '/boxing-mate\\evil',
-      '/boxing-mate?x=1',
-      '/boxing-mate#frag',
-      '/boxing-mate/bad$seg',
-      '/boxing-mate\u0000',
+      '/boxingmate//',
+      '/boxingmate/..',
+      '/boxingmate/.',
+      '/boxingmate/../other',
+      '/boxingmate/%2e%2e',
+      '/boxingmate/..%2fsecret',
+      '/boxingmate/foo%20bar',
+      '/boxingmate/./sub',
+      '/boxingmate\\evil',
+      '/boxingmate?x=1',
+      '/boxingmate#frag',
+      '/boxingmate/bad$seg',
+      '/boxingmate\u0000',
       '/boxing mate',
     ]) {
-      expect(normalizeBaseUrl(unsafe)).toBe('/boxing-mate/');
+      expect(normalizeBaseUrl(unsafe)).toBe('/boxingmate/');
     }
   });
 
-  it('resolves app paths cleanly against /boxing-mate/, custom bases, and root "/"', () => {
-    expect(resolveAppPath('api/summary', '/boxing-mate/')).toBe(
-      '/boxing-mate/api/summary',
+  it('resolves app paths cleanly against /boxingmate/, custom bases, and root "/"', () => {
+    expect(resolveAppPath('api/summary', '/boxingmate/')).toBe(
+      '/boxingmate/api/summary',
     );
     expect(resolveAppPath('/api/tts', '/')).toBe('/api/tts');
-    expect(resolveAppPath('/api/health', '/boxing-mate/')).toBe(
-      '/boxing-mate/api/health',
+    expect(resolveAppPath('/api/health', '/boxingmate/')).toBe(
+      '/boxingmate/api/health',
     );
-    expect(resolveAppPath('api/health')).toBe('/boxing-mate/api/health');
-    expect(resolveAppPath('api/health', 'boxing-mate')).toBe(
-      '/boxing-mate/api/health',
+    expect(resolveAppPath('api/health')).toBe('/boxingmate/api/health');
+    expect(resolveAppPath('api/health', 'boxingmate')).toBe(
+      '/boxingmate/api/health',
     );
-    expect(resolveAppPath('./api/tts', '/boxing-mate')).toBe(
-      '/boxing-mate/api/tts',
+    expect(resolveAppPath('./api/tts', '/boxingmate')).toBe(
+      '/boxingmate/api/tts',
     );
-    expect(resolveAppPath('api/tts?voice=1#fast', '/boxing-mate/')).toBe(
-      '/boxing-mate/api/tts?voice=1#fast',
+    expect(resolveAppPath('api/tts?voice=1#fast', '/boxingmate/')).toBe(
+      '/boxingmate/api/tts?voice=1#fast',
     );
-    expect(resolveAppPath('', '/boxing-mate/')).toBe('/boxing-mate/');
-    expect(resolveAppPath('/', '/boxing-mate/')).toBe('/boxing-mate/');
+    expect(resolveAppPath('', '/boxingmate/')).toBe('/boxingmate/');
+    expect(resolveAppPath('/', '/boxingmate/')).toBe('/boxingmate/');
     expect(resolveAppPath('', '/')).toBe('/');
     expect(resolveAppPath('/', '/')).toBe('/');
   });
@@ -93,7 +93,7 @@ describe('apiPath (normalizeBaseUrl & resolveAppPath)', () => {
       'api/tts\u0000evil',
       'api/with space',
     ]) {
-      expect(resolveAppPath(unsafe, '/boxing-mate/')).toBe('/boxing-mate/');
+      expect(resolveAppPath(unsafe, '/boxingmate/')).toBe('/boxingmate/');
       expect(resolveAppPath(unsafe, '/')).toBe('/');
     }
   });

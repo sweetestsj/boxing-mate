@@ -30,7 +30,7 @@ function createStubCanvas2dContext(): CanvasRenderingContext2D {
 describe('Boxing Mate Vertical Slice Integration', () => {
   beforeEach(() => {
     localStorage.clear();
-    vi.stubEnv('BASE_URL', '/boxing-mate/');
+    vi.stubEnv('BASE_URL', '/boxingmate/');
     vi.useFakeTimers();
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
       () => createStubCanvas2dContext(),
@@ -431,16 +431,16 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(urlRevokeSpy).toHaveBeenCalledWith('blob:late-recording');
   });
 
-  it('defaults summaryAdapter to POST /boxing-mate/api/summary and renders LLM cornerman summary when backend responds', async () => {
+  it('defaults summaryAdapter to POST /boxingmate/api/summary and renders LLM cornerman summary when backend responds', async () => {
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/boxing-mate/api/health') {
+      if (input === '/boxingmate/api/health') {
         return {
           ok: true,
           status: 200,
           json: async () => ({
             ok: true,
             port: 5852,
-            basePath: '/boxing-mate',
+            basePath: '/boxingmate',
             llm: { configured: true, provider: 'gemini' },
             tts: { configured: true, provider: 'local' },
           }),
@@ -482,7 +482,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     });
 
     const summaryCalls = fetchMock.mock.calls.filter(
-      (call) => call[0] === '/boxing-mate/api/summary',
+      (call) => call[0] === '/boxingmate/api/summary',
     );
     expect(summaryCalls).toHaveLength(1);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -498,7 +498,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('always posts round summaries to /boxing-mate/api/summary even when customVoiceEndpoint is configured in settings', async () => {
+  it('always posts round summaries to /boxingmate/api/summary even when customVoiceEndpoint is configured in settings', async () => {
     localStorage.setItem(
       SETTINGS_STORAGE_KEY,
       JSON.stringify({
@@ -512,7 +512,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     );
 
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/boxing-mate/api/health') {
+      if (input === '/boxingmate/api/health') {
         return { ok: false, status: 503, json: async () => ({}) };
       }
       return {
@@ -541,10 +541,10 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     });
 
     const postCalls = fetchMock.mock.calls.filter(
-      (call) => call[0] !== '/boxing-mate/api/health',
+      (call) => call[0] !== '/boxingmate/api/health',
     );
     expect(postCalls).toHaveLength(1);
-    expect(postCalls[0][0]).toBe('/boxing-mate/api/summary');
+    expect(postCalls[0][0]).toBe('/boxingmate/api/summary');
     expect(postCalls[0][0]).not.toBe('https://tts.example.com/speak');
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
@@ -619,10 +619,10 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(spokenCalls[0].text.toLowerCase()).toContain('cooking');
   });
 
-  it('routes Auto default persona to /boxing-mate/api/tts, Auto + Custom Voice persona to Custom TTS Endpoint, and hides endpoint input in Browser Only mode', async () => {
+  it('routes Auto default persona to /boxingmate/api/tts, Auto + Custom Voice persona to Custom TTS Endpoint, and hides endpoint input in Browser Only mode', async () => {
     const ttsCalls: string[] = [];
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/boxing-mate/api/health') {
+      if (input === '/boxingmate/api/health') {
         return { ok: false, status: 503, json: async () => ({}) };
       }
       ttsCalls.push(input);
@@ -636,7 +636,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    // Default Auto + Championship Hype hides Custom TTS Endpoint and routes Test Voice to /boxing-mate/api/tts
+    // Default Auto + Championship Hype hides Custom TTS Endpoint and routes Test Voice to /boxingmate/api/tts
     expect(screen.getByLabelText('Voice Engine Override')).toHaveValue('auto');
     expect(
       screen.queryByLabelText('Custom TTS Endpoint'),
@@ -646,7 +646,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Test Voice' }));
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(ttsCalls).toEqual(['/boxing-mate/api/tts']);
+    expect(ttsCalls).toEqual(['/boxingmate/api/tts']);
 
     // Selecting Custom Voice while in Auto reveals Advanced Audio + Custom TTS Endpoint and routes Test Voice there
     fireEvent.change(screen.getByLabelText('Voice Coach'), {
@@ -662,7 +662,7 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(ttsCalls).toEqual([
-      '/boxing-mate/api/tts',
+      '/boxingmate/api/tts',
       'https://my-tts.example.com/speak',
     ]);
 
@@ -682,21 +682,21 @@ describe('Boxing Mate Vertical Slice Integration', () => {
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(ttsCalls).toEqual([
-      '/boxing-mate/api/tts',
+      '/boxingmate/api/tts',
       'https://my-tts.example.com/speak',
     ]);
   });
 
   it('supports custom Min/Sec round timer selection, clamps into 0:10..10:00, lists all 7 personas, and reflects ElevenLabs/OpenAI HD voice status', async () => {
     const fetchMock = vi.fn(async (input: string) => {
-      if (input === '/boxing-mate/api/health') {
+      if (input === '/boxingmate/api/health') {
         return {
           ok: true,
           status: 200,
           json: async () => ({
             ok: true,
             port: 5852,
-            basePath: '/boxing-mate',
+            basePath: '/boxingmate',
             llm: { configured: true, provider: 'openai' },
             tts: { configured: true, provider: 'elevenlabs' },
           }),
