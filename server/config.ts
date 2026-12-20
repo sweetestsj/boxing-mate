@@ -5,7 +5,7 @@ import type { VoicePersonaId } from '../src/core/types.js';
 export const CANONICAL_PORT = 5852;
 export const DEV_API_PORT = 5853;
 export const DEFAULT_HOST = '127.0.0.1';
-export const DEFAULT_BASE_PATH = '/boxing-mate';
+export const DEFAULT_BASE_PATH = '/boxingmate';
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 export const DEFAULT_LLM_TIMEOUT_MS = 8000;
@@ -284,7 +284,7 @@ const MAX_BASE_PATH_LENGTH = 256;
 const SAFE_BASE_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
 
 /**
- * Normalizes `BASE_PATH` with a leading slash and no trailing slash (`'/boxing-mate'`),
+ * Normalizes `BASE_PATH` with a leading slash and no trailing slash (`'/boxingmate'`),
  * or `''` when explicitly set to `'/'`. Rejects `:`, `%`, control chars, `.`/`..`, `\\`, and `//`.
  */
 export function normalizeServerBasePath(raw: unknown): string {

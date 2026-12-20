@@ -90,7 +90,7 @@ function hasAudioContextSupport(
 }
 
 /**
- * Browser `VoiceAdapter` combining HTTP TTS (defaulting to base-aware `/boxing-mate/api/tts` or custom endpoint) + Web Audio API
+ * Browser `VoiceAdapter` combining HTTP TTS (defaulting to base-aware `/boxingmate/api/tts` or custom endpoint) + Web Audio API
  * buffer playback with automatic fallback to `WebSpeechVoiceAdapter` and generation-guarded `stop()`.
  */
 export class HybridVoiceAdapter implements VoiceAdapter {

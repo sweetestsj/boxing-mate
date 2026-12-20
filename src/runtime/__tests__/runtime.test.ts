@@ -749,7 +749,7 @@ describe('PoseTracker, requestCameraStream & drawPoseOverlay', () => {
 
 describe('HybridVoiceAdapter', () => {
   beforeEach(() => {
-    vi.stubEnv('BASE_URL', '/boxing-mate/');
+    vi.stubEnv('BASE_URL', '/boxingmate/');
   });
 
   function createFakeAudioContext(options?: {
@@ -842,7 +842,7 @@ describe('HybridVoiceAdapter', () => {
     };
   }
 
-  it('unlocks both Web Audio and fallback speech synchronously and plays /boxing-mate/api/tts audio in auto mode', async () => {
+  it('unlocks both Web Audio and fallback speech synchronously and plays /boxingmate/api/tts audio in auto mode', async () => {
     const audioRig = createFakeAudioContext();
     const fallbackRig = createFakeFallbackVoice();
     const fetchCalls: Array<{ url: string; body?: string }> = [];
@@ -879,7 +879,7 @@ describe('HybridVoiceAdapter', () => {
       expect(audioRig.sources).toHaveLength(2);
     });
     expect(fetchCalls).toHaveLength(1);
-    expect(fetchCalls[0].url).toBe('/boxing-mate/api/tts');
+    expect(fetchCalls[0].url).toBe('/boxingmate/api/tts');
     expect(JSON.parse(fetchCalls[0].body ?? '{}')).toMatchObject({
       text: 'Snap that jab!',
       persona: 'old_school_cornerman',
@@ -981,7 +981,7 @@ describe('HybridVoiceAdapter', () => {
     expect(fetchUrls).toEqual([]);
     expect(fallbackRig.calls).toEqual(['Browser only cue']);
 
-    // Auto mode routes persona === 'custom' to customEndpoint when valid, and default personas to /boxing-mate/api/tts
+    // Auto mode routes persona === 'custom' to customEndpoint when valid, and default personas to /boxingmate/api/tts
     const autoWithCustom = new HybridVoiceAdapter({
       backend: 'auto',
       customEndpoint: 'https://auto-custom.example.com/tts',
@@ -1007,11 +1007,11 @@ describe('HybridVoiceAdapter', () => {
     audioRig.sources[1].onended?.();
     await pAutoCustom;
     expect(fetchUrls).toEqual([
-      '/boxing-mate/api/tts',
+      '/boxingmate/api/tts',
       'https://auto-custom.example.com/tts',
     ]);
 
-    // Custom mode posts to customEndpoint (never /boxing-mate/api/tts) for any persona
+    // Custom mode posts to customEndpoint (never /boxingmate/api/tts) for any persona
     fetchUrls.length = 0;
     const customMode = new HybridVoiceAdapter({
       backend: 'custom',
