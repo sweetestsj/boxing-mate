@@ -4,12 +4,15 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:5852:5852"
+    volumes:
+      - ./data:/app/data
     env_file:
       - path: .env
         required: false
     environment:
       HOST: "0.0.0.0"
       PORT: "5852"
+      BOXING_MATE_DATA_DIR: "/app/data"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -26,6 +29,7 @@ services:
       - .:/app
       - /app/node_modules
       - /app/dist-server
+      - ./data:/app/data
     env_file:
       - path: .env
         required: false
@@ -33,6 +37,7 @@ services:
       HOST: "0.0.0.0"
       BOXING_MATE_API_DEV: "1"
       PORT: "5853"
+      BOXING_MATE_DATA_DIR: "/app/data"
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

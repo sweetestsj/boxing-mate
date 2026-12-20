@@ -822,6 +822,29 @@ export function formatCueForPersona(
 }
 
 /**
+ * Returns the primary (index 0) spoken phrase for each core live coaching cue key
+ * for the requested persona (defaults to `'custom'`). Reused by server voice-profile
+ * pre-warming so cached cue strings stay strictly in sync with live coaching.
+ */
+export function getPrimaryPersonaCuePhrases(
+  persona: VoicePersonaId = 'custom',
+): string[] {
+  const templates = Object.prototype.hasOwnProperty.call(
+    PERSONA_TEMPLATES,
+    persona,
+  )
+    ? PERSONA_TEMPLATES[persona]
+    : PERSONA_TEMPLATES.custom;
+  const phrases: string[] = [];
+  for (const pool of Object.values(templates)) {
+    if (Array.isArray(pool) && pool.length > 0 && typeof pool[0] === 'string') {
+      phrases.push(pool[0]);
+    }
+  }
+  return phrases;
+}
+
+/**
  * Silent `VoiceAdapter` used when voice is muted or in headless environments.
  */
 export class NoopVoiceAdapter implements VoiceAdapter {

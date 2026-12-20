@@ -466,6 +466,8 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       basePath: '/boxingmate',
       llm: { configured: true, provider: 'gemini' },
       tts: { configured: true, provider: 'local' },
+      pinRequired: false,
+      voiceCloning: { configured: false, provider: 'none' },
     });
 
     const postHealth = await fetch(`${baseUrl}/api/health`, { method: 'POST' });
@@ -1495,6 +1497,8 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       basePath: '/boxingmate',
       llm: { configured: false, provider: 'none' },
       tts: { configured: true, provider: 'openai' },
+      pinRequired: false,
+      voiceCloning: { configured: false, provider: 'none' },
     });
 
     const strippedSummary = await fetch(`${baseUrl}/api/summary`, {
@@ -1542,6 +1546,8 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       basePath: '/boxingmate',
       llm: { configured: false, provider: 'none' },
       tts: { configured: true, provider: 'openai' },
+      pinRequired: false,
+      voiceCloning: { configured: false, provider: 'none' },
     });
 
     const prefixedSummary = await fetch(`${baseUrl}/boxingmate/api/summary`, {
@@ -1684,6 +1690,8 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       basePath: '',
       llm: { configured: false, provider: 'none' },
       tts: { configured: false, provider: 'none' },
+      pinRequired: false,
+      voiceCloning: { configured: false, provider: 'none' },
     });
     const nonPrefixedHealth = await fetch(
       `${rootServer.baseUrl}/boxingmate/api/health`,
@@ -2223,6 +2231,8 @@ describe('Boxing Mate HTTP Server (real socket tests)', () => {
       basePath: '/boxingmate',
       llm: { configured: false, provider: 'none' },
       tts: { configured: false, provider: 'none' },
+      pinRequired: false,
+      voiceCloning: { configured: false, provider: 'none' },
     });
   });
 });
@@ -2275,6 +2285,7 @@ describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', (
       'coverage',
       '*.log',
       '.DS_Store',
+      'data',
     ]) {
       expect(entries).toContain(required);
     }
@@ -2307,6 +2318,9 @@ describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', (
     expect(runtimeStage).toContain(
       'COPY --from=builder --chown=node:node /app/dist-server ./dist-server',
     );
+    expect(runtimeStage).toContain(
+      'RUN mkdir -p /app/data && chown -R node:node /app/data',
+    );
     expect(runtimeStage).not.toContain('node_modules');
     expect(runtimeStage).not.toMatch(/COPY\s+.*\.env/);
 
@@ -2336,10 +2350,12 @@ describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', (
     expect(prodBlock).toContain('build: .');
     expect(prodBlock).toContain('restart: unless-stopped');
     expect(prodBlock).toContain('"127.0.0.1:5852:5852"');
+    expect(prodBlock).toContain('./data:/app/data');
     expect(prodBlock).toContain('path: .env');
     expect(prodBlock).toContain('required: false');
     expect(prodBlock).toContain('HOST: "0.0.0.0"');
     expect(prodBlock).toContain('PORT: "5852"');
+    expect(prodBlock).toContain('BOXING_MATE_DATA_DIR: "/app/data"');
     expect(prodBlock).toContain('"host.docker.internal:host-gateway"');
 
     const apiDevBlock = extractComposeServiceBlock(
@@ -2350,11 +2366,13 @@ describe('Docker Compose, Dockerfile, .dockerignore, and Vite env invariants', (
     expect(apiDevBlock).toContain('- dev');
     expect(apiDevBlock).toContain('target: builder');
     expect(apiDevBlock).toContain('"npm", "run", "dev:server"');
+    expect(apiDevBlock).toContain('./data:/app/data');
     expect(apiDevBlock).toContain('path: .env');
     expect(apiDevBlock).toContain('required: false');
     expect(apiDevBlock).toContain('HOST: "0.0.0.0"');
     expect(apiDevBlock).toContain('BOXING_MATE_API_DEV: "1"');
     expect(apiDevBlock).toContain('PORT: "5853"');
+    expect(apiDevBlock).toContain('BOXING_MATE_DATA_DIR: "/app/data"');
     expect(apiDevBlock).toContain('"host.docker.internal:host-gateway"');
 
     const webDevBlock = extractComposeServiceBlock(

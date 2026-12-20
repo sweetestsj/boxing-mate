@@ -4,12 +4,14 @@ import {
   loadServerConfig,
   resolveLlmStatus,
   resolveTtsStatus,
+  resolveVoiceCloningStatus,
 } from './config.js';
 
 const config = loadServerConfig();
 const server = createBoxingMateServer({ config });
 const llmStatus = resolveLlmStatus(config);
 const ttsStatus = resolveTtsStatus(config);
+const voiceCloningStatus = resolveVoiceCloningStatus(config);
 
 server.listen(config.port, config.host, () => {
   const address = server.address();
@@ -19,7 +21,7 @@ server.listen(config.port, config.host, () => {
       : config.port;
 
   console.log(
-    `[boxing-mate] listening on http://${config.host}:${activePort}${config.basePath}/ (llm=${llmStatus.provider}:${llmStatus.configured}, tts=${ttsStatus.provider}:${ttsStatus.configured})`,
+    `[boxing-mate] listening on http://${config.host}:${activePort}${config.basePath}/ (llm=${llmStatus.provider}:${llmStatus.configured}, tts=${ttsStatus.provider}:${ttsStatus.configured}, pin=${config.accessPin !== null}, clone=${voiceCloningStatus.provider}:${voiceCloningStatus.configured})`,
   );
 });
 

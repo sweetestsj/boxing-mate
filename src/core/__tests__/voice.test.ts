@@ -6,6 +6,7 @@ import {
   VOICE_PERSONAS,
   VOICE_PERSONA_LIST,
   formatCueForPersona,
+  getPrimaryPersonaCuePhrases,
 } from '../voice';
 
 afterEach(() => {
@@ -215,6 +216,33 @@ describe('VOICE_PERSONAS & formatCueForPersona', () => {
     );
     expect(leftHeavy.toLowerCase()).toContain('left');
     expect(leftHeavy.toLowerCase()).toContain('right');
+  });
+
+  it('exports primary persona cue phrases aligned with formatCueForPersona and <= 160 chars', () => {
+    const customPhrases = getPrimaryPersonaCuePhrases();
+    expect(customPhrases).toHaveLength(17);
+    expect(new Set(customPhrases).size).toBe(17);
+    for (const phrase of customPhrases) {
+      expect(phrase.trim().length).toBeGreaterThan(0);
+      expect(phrase.length).toBeLessThanOrEqual(160);
+    }
+    expect(customPhrases).toContain(
+      formatCueForPersona(
+        {
+          id: 'left_guard_drop-1',
+          category: 'guard',
+          priority: 'high',
+          text: 'fallback',
+          timestampMs: 0,
+          issueKey: 'left_guard_drop',
+        },
+        'custom',
+      ),
+    );
+
+    const oldSchoolPhrases = getPrimaryPersonaCuePhrases('old_school_cornerman');
+    expect(oldSchoolPhrases).toHaveLength(17);
+    expect(oldSchoolPhrases).not.toEqual(customPhrases);
   });
 });
 
