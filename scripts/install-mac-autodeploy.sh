@@ -5,6 +5,13 @@ LABEL="com.boxing-mate.autodeploy"
 PLIST_PATH="${HOME}/Library/LaunchAgents/${LABEL}.plist"
 LOG_PATH="${HOME}/Library/Logs/boxing-mate-autodeploy.log"
 REPO_DIR="${BOXING_MATE_REPO_DIR:-${HOME}/projects/boxing-mate}"
+case "$REPO_DIR" in
+  /*) ;;
+  *) REPO_DIR="${PWD}/${REPO_DIR}" ;;
+esac
+if [ -d "$REPO_DIR" ]; then
+  REPO_DIR="$(cd "$REPO_DIR" && pwd -P)"
+fi
 DEPLOY_SCRIPT="${REPO_DIR}/scripts/mac-auto-deploy.sh"
 
 usage() {

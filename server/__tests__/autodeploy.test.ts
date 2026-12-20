@@ -213,7 +213,7 @@ describe('Mac mini Colima auto-deploy scripts', () => {
     await expect(fs.access(lockDir)).rejects.toThrow();
   });
 
-  it('rejects flag-like branch names and handles transient git fetch failures gracefully', async () => {
+  it('strictly rejects empty, flag-like, refspec-injection, and malformed branch names without touching local refs, and handles transient git fetch failures gracefully', async () => {
     const fixture = await setupGitFixture();
     const dockerLog = path.join(fixture.root, 'docker.log');
     const fakeDocker = path.join(fixture.root, 'docker');
@@ -222,16 +222,52 @@ describe('Mac mini Colima auto-deploy scripts', () => {
     });
     const lockDir = path.join(fixture.root, 'deploy.lock');
 
-    const badBranch = runCmd('bash', [deployScript], {
-      env: {
-        ...process.env,
-        BOXING_MATE_REPO_DIR: fixture.cloneDir,
-        BOXING_MATE_BRANCH: '--upload-pack=evil',
-        BOXING_MATE_LOCK_DIR: lockDir,
-        BOXING_MATE_DOCKER_BIN: fakeDocker,
-      },
-    });
-    expect(badBranch.status).toBe(1);
+    // Create a local branch `target` at initialSha and advance origin/main so refspec injection would overwrite it.
+    expect(
+      runCmd('git', ['branch', 'target', fixture.initialSha], {
+        cwd: fixture.cloneDir,
+      }).status,
+    ).toBe(0);
+    await fixture.pushUpstreamCommit('v2\n', 'advance to v2');
+
+    for (const invalidBranch of [
+      '',
+      '   ',
+      '--upload-pack=evil',
+      '-q',
+      '+main:refs/heads/target',
+      'main:refs/heads/hijack',
+      'refs/heads/main',
+      'main;id',
+      'main..HEAD',
+      '/main',
+      'main/',
+    ]) {
+      const res = runCmd('bash', [deployScript], {
+        env: {
+          ...process.env,
+          BOXING_MATE_REPO_DIR: fixture.cloneDir,
+          BOXING_MATE_BRANCH: invalidBranch,
+          BOXING_MATE_LOCK_DIR: lockDir,
+          BOXING_MATE_DOCKER_BIN: fakeDocker,
+        },
+      });
+      expect(res.status, `branch=${JSON.stringify(invalidBranch)}`).toBe(1);
+      expect(res.stdout).toContain('Error: invalid BOXING_MATE_BRANCH');
+    }
+
+    // Confirm local `target` was untouched and `hijack` was never created.
+    expect(
+      runCmd('git', ['rev-parse', 'refs/heads/target'], {
+        cwd: fixture.cloneDir,
+      }).stdout.trim(),
+    ).toBe(fixture.initialSha);
+    expect(
+      runCmd('git', ['rev-parse', '--verify', 'refs/heads/hijack'], {
+        cwd: fixture.cloneDir,
+      }).status,
+    ).not.toBe(0);
+    await expect(fs.access(dockerLog)).rejects.toThrow();
 
     // Point origin at a nonexistent path to simulate transient fetch failure
     expect(
@@ -252,6 +288,124 @@ describe('Mac mini Colima auto-deploy scripts', () => {
     expect(fetchFail.status).toBe(0);
     expect(fetchFail.stdout).toContain('Warning: git fetch origin main failed');
     await expect(fs.access(lockDir)).rejects.toThrow();
+  });
+
+  it('cleans up the lock and exits immediately with 143 on SIGTERM and 130 on SIGINT instead of continuing deploy', async () => {
+    const fixture = await setupGitFixture();
+    await fixture.pushUpstreamCommit('v2\n', 'advance to v2');
+    const dockerLog = path.join(fixture.root, 'docker.log');
+    const lockDir = path.join(fixture.root, 'deploy.lock');
+
+    const termDuringInfo = path.join(fixture.root, 'docker-term-info');
+    await fs.writeFile(
+      termDuringInfo,
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> ${JSON.stringify(dockerLog)}
+if [ "\${1:-}" = "info" ]; then
+  kill -TERM "$PPID"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const termInfoRes = runCmd('bash', [deployScript], {
+      env: {
+        ...process.env,
+        BOXING_MATE_REPO_DIR: fixture.cloneDir,
+        BOXING_MATE_LOCK_DIR: lockDir,
+        BOXING_MATE_DOCKER_BIN: termDuringInfo,
+      },
+    });
+    expect(termInfoRes.status).toBe(143);
+    expect(termInfoRes.stdout).not.toContain('Deploy complete');
+    expect((await fs.readFile(dockerLog, 'utf8')).trim().split('\n')).toEqual([
+      'info',
+    ]);
+    await expect(fs.access(lockDir)).rejects.toThrow();
+
+    // SIGTERM during compose: removes lock, skips "Deploy complete", exits 143
+    await fs.rm(dockerLog, { force: true });
+    const termDuringCompose = path.join(fixture.root, 'docker-term-compose');
+    await fs.writeFile(
+      termDuringCompose,
+      `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> ${JSON.stringify(dockerLog)}
+if [ "\${1:-}" = "compose" ]; then
+  kill -TERM "$PPID"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const termComposeRes = runCmd('bash', [deployScript], {
+      env: {
+        ...process.env,
+        BOXING_MATE_REPO_DIR: fixture.cloneDir,
+        BOXING_MATE_LOCK_DIR: lockDir,
+        BOXING_MATE_DOCKER_BIN: termDuringCompose,
+      },
+    });
+    expect(termComposeRes.status).toBe(143);
+    expect(termComposeRes.stdout).not.toContain('Deploy complete');
+    await expect(fs.access(lockDir)).rejects.toThrow();
+
+    // SIGINT during info: exits 130 cleanly
+    const intDuringInfo = path.join(fixture.root, 'docker-int-info');
+    await fs.writeFile(
+      intDuringInfo,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "info" ]; then
+  kill -INT "$PPID"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+    const intRes = runCmd('bash', [deployScript], {
+      env: {
+        ...process.env,
+        BOXING_MATE_REPO_DIR: fixture.cloneDir,
+        BOXING_MATE_LOCK_DIR: lockDir,
+        BOXING_MATE_DOCKER_BIN: intDuringInfo,
+      },
+    });
+    expect(intRes.status).toBe(130);
+    await expect(fs.access(lockDir)).rejects.toThrow();
+  });
+
+  it('canonicalizes relative BOXING_MATE_LOCK_DIR before cd so lock cleanup never leaks in caller CWD', async () => {
+    const fixture = await setupGitFixture();
+    const callerCwd = await makeTempDir('bm-autodeploy-caller-');
+    const newSha = await fixture.pushUpstreamCommit('v2\n', 'advance to v2');
+    const dockerLog = path.join(fixture.root, 'docker.log');
+    const fakeDocker = path.join(fixture.root, 'docker');
+    await fs.writeFile(fakeDocker, makeFakeDockerScript(dockerLog, 0), {
+      mode: 0o755,
+    });
+
+    const env = {
+      ...process.env,
+      BOXING_MATE_REPO_DIR: fixture.cloneDir,
+      BOXING_MATE_BRANCH: 'main',
+      BOXING_MATE_LOCK_DIR: 'rel.lock',
+      BOXING_MATE_DOCKER_BIN: fakeDocker,
+    };
+
+    const deployRes = runCmd('bash', [deployScript], { cwd: callerCwd, env });
+    expect(deployRes.status, deployRes.stderr).toBe(0);
+    expect(deployRes.stdout).toContain(`Deploy complete: ${newSha}`);
+    await expect(fs.access(path.join(callerCwd, 'rel.lock'))).rejects.toThrow();
+    await expect(
+      fs.access(path.join(fixture.cloneDir, 'rel.lock')),
+    ).rejects.toThrow();
   });
 
   it('is a quiet no-op when HEAD equals origin/main, then pulls and runs docker compose when origin/main advances', async () => {
@@ -469,6 +623,28 @@ describe('Mac mini Colima auto-deploy scripts', () => {
     );
     expect(specialPlist).toContain('a&amp;b&lt;c&gt;d&apos;e');
     expect(specialPlist).not.toContain("a&b<c>d'e");
+
+    // Relative BOXING_MATE_REPO_DIR is canonicalized to an absolute path in the plist
+    const realFakeRepo = await fs.realpath(fakeRepo);
+    const relInstall = runCmd('bash', [installScript], {
+      cwd: fakeHome,
+      env: {
+        ...env,
+        BOXING_MATE_REPO_DIR: 'projects/boxing-mate',
+      },
+    });
+    expect(relInstall.status, relInstall.stderr).toBe(0);
+    const relPlist = await fs.readFile(plistPath, 'utf8');
+    expect(relPlist).toContain(
+      `<string>${path.join(realFakeRepo, 'scripts', 'mac-auto-deploy.sh')}</string>`,
+    );
+    expect(relPlist).toContain(
+      `<key>WorkingDirectory</key>\n  <string>${realFakeRepo}</string>`,
+    );
+    expect(relPlist).toContain(
+      `<key>BOXING_MATE_REPO_DIR</key>\n    <string>${realFakeRepo}</string>`,
+    );
+    expect(relPlist).not.toContain('<string>projects/boxing-mate</string>');
 
     // Uninstall removes plist and calls launchctl bootout
     const uninstall = runCmd('bash', [installScript, '--uninstall'], { env });

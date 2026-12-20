@@ -4,9 +4,16 @@ set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
 REPO_DIR="${BOXING_MATE_REPO_DIR:-${HOME}/projects/boxing-mate}"
-BRANCH="${BOXING_MATE_BRANCH:-main}"
+BRANCH="${BOXING_MATE_BRANCH-main}"
 LOCK_DIR="${BOXING_MATE_LOCK_DIR:-/tmp/com.boxing-mate.autodeploy.lock}"
 DOCKER_BIN="${BOXING_MATE_DOCKER_BIN:-docker}"
+
+# Canonicalize relative lock path before cd so cleanup() always removes the created lock dir.
+case "$LOCK_DIR" in
+  /*) ;;
+  *) LOCK_DIR="${PWD}/${LOCK_DIR}" ;;
+esac
+
 PID_FILE="${LOCK_DIR}/pid"
 LOCK_HELD=0
 
@@ -22,7 +29,9 @@ cleanup() {
   fi
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 acquire_lock() {
   if mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -58,13 +67,17 @@ acquire_lock() {
   return 1
 }
 
-# Validate branch name so it cannot be interpreted as a git flag.
+# Strictly validate branch name to prevent flag or refspec injection (e.g. "+main:refs/heads/target").
 case "$BRANCH" in
-  ''|-*)
+  ''|-*|refs/*|/*|*/|*[!A-Za-z0-9._/-]*)
     log "Error: invalid BOXING_MATE_BRANCH: ${BRANCH}"
     exit 1
     ;;
 esac
+if ! git check-ref-format --branch "$BRANCH" >/dev/null 2>&1; then
+  log "Error: invalid BOXING_MATE_BRANCH: ${BRANCH}"
+  exit 1
+fi
 
 # Exit gracefully if the repository has not been cloned yet.
 if [ ! -d "$REPO_DIR" ] || [ ! -e "${REPO_DIR}/.git" ]; then
@@ -82,13 +95,13 @@ fi
 
 cd "$REPO_DIR"
 
-if ! GIT_TERMINAL_PROMPT=0 git fetch origin "$BRANCH" --quiet; then
+if ! GIT_TERMINAL_PROMPT=0 git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" --quiet; then
   log "Warning: git fetch origin ${BRANCH} failed; skipping this tick"
   exit 0
 fi
 
 LOCAL_SHA="$(git rev-parse HEAD)"
-REMOTE_SHA="$(git rev-parse "origin/${BRANCH}")"
+REMOTE_SHA="$(git rev-parse "refs/remotes/origin/${BRANCH}")"
 
 if [ "$LOCAL_SHA" = "$REMOTE_SHA" ]; then
   exit 0
