@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_APP_BASE_URL,
+  isRelativeBackendEndpoint,
   normalizeBaseUrl,
   resolveAppPath,
 } from '../apiPath';
@@ -96,5 +97,16 @@ describe('apiPath (normalizeBaseUrl & resolveAppPath)', () => {
       expect(resolveAppPath(unsafe, '/boxingmate/')).toBe('/boxingmate/');
       expect(resolveAppPath(unsafe, '/')).toBe('/');
     }
+  });
+
+  it('identifies strictly relative single-slash backend endpoints via isRelativeBackendEndpoint', () => {
+    expect(isRelativeBackendEndpoint('/boxingmate/api/tts')).toBe(true);
+    expect(isRelativeBackendEndpoint('/api/summary')).toBe(true);
+    expect(isRelativeBackendEndpoint('//evil.example.com/api/tts')).toBe(false);
+    expect(isRelativeBackendEndpoint('https://thirdparty.example.com/tts')).toBe(false);
+    expect(isRelativeBackendEndpoint('http://127.0.0.1:8880/api/tts')).toBe(false);
+    expect(isRelativeBackendEndpoint('api/tts')).toBe(false);
+    expect(isRelativeBackendEndpoint('/api\\evil')).toBe(false);
+    expect(isRelativeBackendEndpoint('/api/tts\n')).toBe(false);
   });
 });

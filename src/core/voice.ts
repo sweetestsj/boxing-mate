@@ -1,10 +1,12 @@
+import { isRelativeBackendEndpoint } from './apiPath.js';
 import { sanitizeCustomVoiceEndpoint } from './settings.js';
-import type {
-  CoachingCue,
-  FetchLike,
-  VoiceAdapter,
-  VoicePersonaId,
-  VoiceSpeakOptions,
+import {
+  isValidVoiceProfileId,
+  type CoachingCue,
+  type FetchLike,
+  type VoiceAdapter,
+  type VoicePersonaId,
+  type VoiceSpeakOptions,
 } from './types.js';
 
 export interface ElevenLabsVoiceSettings {
@@ -870,6 +872,8 @@ export class NoopVoiceAdapter implements VoiceAdapter {
 export interface HttpTtsVoiceAdapterOptions {
   endpoint?: string;
   apiKey?: string;
+  getAccessPin?: () => string | null;
+  onUnauthorized?: () => void;
   fetch?: FetchLike;
   timeoutMs?: number;
   onAudioPayload?: (
@@ -879,6 +883,7 @@ export interface HttpTtsVoiceAdapterOptions {
 }
 
 const DEFAULT_TTS_TIMEOUT_MS = 5000;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 
 /**
  * Pluggable HTTP TTS `VoiceAdapter` ready for ElevenLabs, OpenAI TTS, or a custom TTS proxy.
@@ -888,6 +893,8 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
   readonly id = 'http-tts';
   private readonly endpoint: string;
   private readonly apiKey?: string;
+  private readonly getAccessPin?: () => string | null;
+  private readonly onUnauthorized?: () => void;
   private readonly fetchFn?: FetchLike;
   private readonly timeoutMs: number;
   private readonly onAudioPayload?: (
@@ -901,6 +908,8 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
   constructor(options?: HttpTtsVoiceAdapterOptions) {
     this.endpoint = sanitizeCustomVoiceEndpoint(options?.endpoint ?? '');
     this.apiKey = options?.apiKey;
+    this.getAccessPin = options?.getAccessPin;
+    this.onUnauthorized = options?.onUnauthorized;
     this.fetchFn =
       options?.fetch ??
       (typeof globalThis.fetch === 'function'
@@ -986,18 +995,34 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
       if (this.apiKey) {
         headers.Authorization = `Bearer ${this.apiKey}`;
       }
+      const allowPinAuth = isRelativeBackendEndpoint(targetEndpoint);
+      if (allowPinAuth) {
+        const rawPin = this.getAccessPin?.();
+        if (
+          typeof rawPin === 'string' &&
+          !CONTROL_CHAR_RE.test(rawPin) &&
+          rawPin.trim() !== ''
+        ) {
+          headers['X-Boxing-Mate-Pin'] = rawPin.trim();
+        }
+      }
+
+      const payload: Record<string, unknown> = {
+        text: trimmedText,
+        persona: personaId,
+        rate: options?.rate ?? preset.rate,
+        pitch: options?.pitch ?? preset.pitch,
+        volume: options?.volume ?? 1,
+      };
+      if (isValidVoiceProfileId(options?.voiceProfileId)) {
+        payload.voiceProfileId = options.voiceProfileId;
+      }
 
       const response = await Promise.race([
         this.fetchFn(targetEndpoint, {
           method: 'POST',
           headers,
-          body: JSON.stringify({
-            text: trimmedText,
-            persona: personaId,
-            rate: options?.rate ?? preset.rate,
-            pitch: options?.pitch ?? preset.pitch,
-            volume: options?.volume ?? 1,
-          }),
+          body: JSON.stringify(payload),
           signal: controller?.signal,
         }),
         cancellationPromise,
@@ -1008,6 +1033,9 @@ export class HttpTtsVoiceAdapter implements VoiceAdapter {
       }
 
       if (!response.ok) {
+        if (allowPinAuth && response.status === 401) {
+          this.onUnauthorized?.();
+        }
         throw new Error(`HTTP TTS request failed with status ${response.status}`);
       }
 

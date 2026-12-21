@@ -1,6 +1,7 @@
 import {
   VOICE_BACKENDS,
   VOICE_PERSONA_IDS,
+  isValidVoiceProfileId,
   normalizeRoundDurationSeconds,
   type RoundDurationSeconds,
   type VoiceBackend,
@@ -9,6 +10,7 @@ import {
 
 export const SETTINGS_VERSION = 1 as const;
 export const SETTINGS_STORAGE_KEY = 'boxing-mate:settings';
+export const PIN_STORAGE_KEY = 'boxing-mate:pin';
 export const MAX_CUSTOM_VOICE_ENDPOINT_LENGTH = 2048;
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
@@ -22,6 +24,7 @@ export interface UserSettings {
   voicePersona: VoicePersonaId;
   voiceBackend: VoiceBackend;
   customVoiceEndpoint: string;
+  customVoiceProfileId: string | null;
   showPoseOverlay: boolean;
   recordRound: boolean;
   demoMode: boolean;
@@ -34,6 +37,7 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   voicePersona: 'default_male',
   voiceBackend: 'auto',
   customVoiceEndpoint: '',
+  customVoiceProfileId: null,
   showPoseOverlay: true,
   recordRound: false,
   demoMode: false,
@@ -219,6 +223,10 @@ export function migrateSettings(raw: unknown): UserSettings {
       customVoiceEndpoint: sanitizeCustomVoiceEndpoint(
         safeGetOwn(raw, 'customVoiceEndpoint'),
       ),
+      customVoiceProfileId: (() => {
+        const rawProfileId = safeGetOwn(raw, 'customVoiceProfileId');
+        return isValidVoiceProfileId(rawProfileId) ? rawProfileId : null;
+      })(),
       showPoseOverlay: sanitizeBoolean(
         safeGetOwn(raw, 'showPoseOverlay'),
         DEFAULT_SETTINGS.showPoseOverlay,

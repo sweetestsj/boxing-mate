@@ -40,6 +40,7 @@ describe('DEFAULT_SETTINGS', () => {
       voicePersona: 'default_male',
       voiceBackend: 'auto',
       customVoiceEndpoint: '',
+      customVoiceProfileId: null,
       showPoseOverlay: true,
       recordRound: false,
       demoMode: false,
@@ -80,6 +81,7 @@ describe('migrateSettings', () => {
       voicePersona: 'old_school_cornerman',
       voiceBackend: 'custom',
       customVoiceEndpoint: '  https://voice.example.com/tts  ',
+      customVoiceProfileId: null,
       showPoseOverlay: false,
       recordRound: true,
       demoMode: true,
@@ -92,6 +94,7 @@ describe('migrateSettings', () => {
       voicePersona: 'old_school_cornerman',
       voiceBackend: 'custom',
       customVoiceEndpoint: 'https://voice.example.com/tts',
+      customVoiceProfileId: null,
       showPoseOverlay: false,
       recordRound: true,
       demoMode: true,
@@ -426,6 +429,7 @@ describe('loadSettings & saveSettings', () => {
       voicePersona: 'old_school_cornerman',
       voiceBackend: 'browser',
       customVoiceEndpoint: 'https://tts.example.com/v1',
+      customVoiceProfileId: null,
       showPoseOverlay: false,
       recordRound: true,
       demoMode: true,
@@ -531,6 +535,36 @@ describe('loadSettings & saveSettings', () => {
       if (originalDescriptor) {
         Object.defineProperty(globalThis, 'localStorage', originalDescriptor);
       }
+    }
+  });
+
+  it('defaults customVoiceProfileId to null and validates strictly against vp_<16 hex>', () => {
+    expect(DEFAULT_SETTINGS.customVoiceProfileId).toBeNull();
+    expect(migrateSettings({ roundDurationSeconds: 120 }).customVoiceProfileId).toBeNull();
+
+    const validId = 'vp_0123456789abcdef';
+    expect(
+      migrateSettings({
+        version: 1,
+        customVoiceProfileId: validId,
+      }).customVoiceProfileId,
+    ).toBe(validId);
+
+    for (const invalid of [
+      null,
+      undefined,
+      '',
+      'vp_short',
+      'vp_0123456789ABCDEF',
+      'vp_0123456789abcdef\n',
+      '../etc/passwd',
+      'vp_0123456789abcdefg',
+      123,
+      {},
+    ]) {
+      expect(
+        migrateSettings({ customVoiceProfileId: invalid }).customVoiceProfileId,
+      ).toBeNull();
     }
   });
 });

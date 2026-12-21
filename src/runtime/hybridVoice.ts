@@ -1,11 +1,12 @@
-import { resolveAppPath } from '../core/apiPath';
+import { isRelativeBackendEndpoint, resolveAppPath } from '../core/apiPath';
 import { sanitizeCustomVoiceEndpoint } from '../core/settings';
-import type {
-  FetchLike,
-  VoiceAdapter,
-  VoiceBackend,
-  VoicePersonaId,
-  VoiceSpeakOptions,
+import {
+  isValidVoiceProfileId,
+  type FetchLike,
+  type VoiceAdapter,
+  type VoiceBackend,
+  type VoicePersonaId,
+  type VoiceSpeakOptions,
 } from '../core/types';
 import { HttpTtsVoiceAdapter } from '../core/voice';
 import { WebSpeechVoiceAdapter } from './webSpeechVoice';
@@ -46,6 +47,9 @@ export interface HybridVoiceAdapterOptions {
   backend?: VoiceBackend;
   endpoint?: string;
   customEndpoint?: string;
+  getVoiceProfileId?: () => string | null;
+  getAccessPin?: () => string | null;
+  onUnauthorized?: () => void;
   fetch?: FetchLike;
   timeoutMs?: number;
   maxAudioPlayWaitMs?: number;
@@ -99,6 +103,9 @@ export class HybridVoiceAdapter implements VoiceAdapter {
   private readonly backend: VoiceBackend;
   private readonly defaultEndpoint: string;
   private readonly customEndpoint: string;
+  private readonly getVoiceProfileId?: () => string | null;
+  private readonly getAccessPin?: () => string | null;
+  private readonly onUnauthorized?: () => void;
   private readonly fetchFn?: FetchLike;
   private readonly timeoutMs?: number;
   private readonly maxAudioPlayWaitMs: number;
@@ -121,6 +128,9 @@ export class HybridVoiceAdapter implements VoiceAdapter {
     this.customEndpoint = sanitizeCustomVoiceEndpoint(
       options?.customEndpoint ?? '',
     );
+    this.getVoiceProfileId = options?.getVoiceProfileId;
+    this.getAccessPin = options?.getAccessPin;
+    this.onUnauthorized = options?.onUnauthorized;
 
     this.fetchFn = options?.fetch;
     this.timeoutMs = options?.timeoutMs;
@@ -208,6 +218,7 @@ export class HybridVoiceAdapter implements VoiceAdapter {
   private resolveSpeakEndpoint(
     persona?: VoicePersonaId,
     overrideCustomEndpoint?: string,
+    activeProfileId?: string | null,
   ): string | null {
     if (this.backend === 'browser') {
       return null;
@@ -220,6 +231,9 @@ export class HybridVoiceAdapter implements VoiceAdapter {
 
     if (this.backend === 'custom') {
       return cleanCustom !== '' ? cleanCustom : null;
+    }
+    if (activeProfileId) {
+      return this.defaultEndpoint !== '' ? this.defaultEndpoint : null;
     }
     if (persona === 'custom' && cleanCustom !== '') {
       return cleanCustom;
@@ -341,15 +355,27 @@ export class HybridVoiceAdapter implements VoiceAdapter {
     }
 
     const myGeneration = this.playbackGeneration;
+    const rawProfileId =
+      options?.voiceProfileId !== undefined
+        ? options.voiceProfileId
+        : this.getVoiceProfileId?.() ?? null;
+    const activeProfileId = isValidVoiceProfileId(rawProfileId)
+      ? rawProfileId
+      : null;
+
     const endpoint = this.resolveSpeakEndpoint(
       options?.persona,
       options?.customEndpoint,
+      activeProfileId,
     );
 
     if (endpoint !== null) {
       let playedHttpAudio = false;
+      const allowPinAuth = isRelativeBackendEndpoint(endpoint);
       const httpAdapter = new HttpTtsVoiceAdapter({
         endpoint,
+        getAccessPin: allowPinAuth ? this.getAccessPin : undefined,
+        onUnauthorized: allowPinAuth ? this.onUnauthorized : undefined,
         fetch: this.fetchFn,
         timeoutMs: this.timeoutMs,
         onAudioPayload: async (audio) => {
@@ -366,6 +392,7 @@ export class HybridVoiceAdapter implements VoiceAdapter {
         await httpAdapter.speak(trimmed, {
           ...options,
           customEndpoint: undefined,
+          voiceProfileId: activeProfileId,
           interrupt: false,
         });
         if (

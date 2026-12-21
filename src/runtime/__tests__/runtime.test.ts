@@ -23,6 +23,14 @@ import {
   type SpeechSynthesisLike,
   type SpeechUtteranceLike,
 } from '../webSpeechVoice';
+import {
+  VoiceSampleRecorder,
+  blobToBase64,
+} from '../voiceRecorder';
+import {
+  isAdminPathname,
+  normalizeVoiceProfile,
+} from '../voiceApi';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -1159,5 +1167,410 @@ describe('HybridVoiceAdapter', () => {
     audioRig3.sources[1].onended?.();
     await pSecond;
     expect(fallbackRig.calls).toEqual([]);
+  });
+
+  it('routes voiceProfileId with X-Boxing-Mate-Pin to /api/tts even for custom persona, invokes onUnauthorized on 401, and falls back to Web Speech', async () => {
+    const calls: Array<{ url: string; headers?: Record<string, string>; body?: string }> = [];
+    const fallbackRig = createFakeFallbackVoice();
+    const audioRig = createFakeAudioContext();
+    const onUnauthorized = vi.fn();
+
+    let responseStatus = 200;
+    const adapter = new HybridVoiceAdapter({
+      backend: 'auto',
+      customEndpoint: 'https://custom-legacy.example.com/tts',
+      getVoiceProfileId: () => 'vp_0123456789abcdef',
+      getAccessPin: () => '4829',
+      onUnauthorized,
+      fetch: async (url, init) => {
+        calls.push({ url, headers: init?.headers, body: init?.body });
+        return {
+          ok: responseStatus === 200,
+          status: responseStatus,
+          json: async () => ({}),
+          arrayBuffer: async () => new ArrayBuffer(8),
+        };
+      },
+      fallbackAdapter: fallbackRig.adapter,
+      createAudioContext: () => audioRig.ctx,
+    });
+
+    const p1 = adapter.speak('Snap the jab!', { persona: 'custom' });
+    await vi.waitFor(() => expect(audioRig.sources).toHaveLength(1));
+    audioRig.sources[0].onended?.();
+    await p1;
+
+    expect(calls[0].url).toBe('/boxingmate/api/tts');
+    expect(calls[0].headers?.['X-Boxing-Mate-Pin']).toBe('4829');
+    expect(JSON.parse(calls[0].body ?? '{}').voiceProfileId).toBe(
+      'vp_0123456789abcdef',
+    );
+    expect(fallbackRig.calls).toEqual([]);
+
+    // 401 clears PIN via onUnauthorized and falls back to Web Speech
+    responseStatus = 401;
+    await adapter.speak('Keep hands up!', { persona: 'custom' });
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(fallbackRig.calls).toEqual(['Keep hands up!']);
+
+    // 503 also falls back cleanly to Web Speech
+    responseStatus = 503;
+    await adapter.speak('Slip left!', { persona: 'custom' });
+    expect(fallbackRig.calls).toEqual(['Keep hands up!', 'Slip left!']);
+  });
+});
+
+describe('VoiceSampleRecorder & voiceApi helpers', () => {
+  it('captures audio with MIME fallback, ticks elapsed timer, auto-stops at maxDurationSeconds, stops mic tracks, and revokes ObjectURLs', async () => {
+    vi.useFakeTimers();
+    let now = 1000;
+    const stopTrack = vi.fn();
+    const fakeStream = {
+      getTracks: () => [{ stop: stopTrack }],
+    } as unknown as MediaStream;
+
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const urlApi = {
+      createObjectURL: () => {
+        const u = `blob:voice-${createdUrls.length + 1}`;
+        createdUrls.push(u);
+        return u;
+      },
+      revokeObjectURL: (u: string) => {
+        revokedUrls.push(u);
+      },
+    };
+
+    const ticks: number[] = [];
+    let autoStoppedResult: unknown = undefined;
+    let activeRecorder: MediaRecorderLike | null = null;
+
+    const recorder = new VoiceSampleRecorder({
+      getUserMedia: async () => fakeStream,
+      isTypeSupported: (mime) => mime === 'audio/mp4',
+      createRecorder: () => {
+        const instance: MediaRecorderLike = {
+          state: 'inactive',
+          mimeType: 'audio/mp4',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {
+            (instance as { state: string }).state = 'recording';
+            instance.ondataavailable?.({
+              data: new Blob([new Uint8Array(1200)], { type: 'audio/mp4' }),
+            });
+          },
+          stop() {
+            (instance as { state: string }).state = 'inactive';
+            instance.onstop?.();
+          },
+        };
+        activeRecorder = instance;
+        return instance;
+      },
+      urlApi,
+      maxDurationSeconds: 2,
+      nowMs: () => now,
+      onTick: (sec) => ticks.push(sec),
+      onAutoStop: (res) => {
+        autoStoppedResult = res;
+      },
+    });
+
+    const startRes = await recorder.start();
+    expect(startRes.ok).toBe(true);
+    expect(recorder.isRecording()).toBe(true);
+    expect(activeRecorder).not.toBeNull();
+
+    now += 1000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ticks.some((t) => t >= 1)).toBe(true);
+
+    // Trigger auto-stop at 2s
+    now += 1000;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(autoStoppedResult).toMatchObject({
+      mimeType: 'audio/mp4',
+      durationSeconds: 2,
+      previewUrl: 'blob:voice-1',
+    });
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+
+    // Dispose revokes preview URL
+    recorder.dispose();
+    expect(revokedUrls).toEqual(['blob:voice-1']);
+  });
+
+  it('handles stop timeout, late-resolved getUserMedia cancellation, permission errors, and blobToBase64', async () => {
+    vi.useFakeTimers();
+
+    // 1. Permission error mapping
+    const denied = new VoiceSampleRecorder({
+      getUserMedia: async () => {
+        const err = new Error('denied');
+        err.name = 'NotAllowedError';
+        throw err;
+      },
+      createRecorder: () => ({} as MediaRecorderLike),
+      urlApi: null,
+    });
+    const deniedRes = await denied.start();
+    expect(deniedRes.ok).toBe(false);
+    expect(deniedRes.errorMessage).toContain('permission denied');
+
+    // 2. Late getUserMedia stream after cancel() stops tracks immediately
+    let resolveLate!: (stream: MediaStream) => void;
+    const lateStop = vi.fn();
+    const lateRecorder = new VoiceSampleRecorder({
+      getUserMedia: () =>
+        new Promise<MediaStream>((resolve) => {
+          resolveLate = resolve;
+        }),
+      createRecorder: () => ({} as MediaRecorderLike),
+      urlApi: null,
+    });
+    const pendingStart = lateRecorder.start();
+    lateRecorder.cancel();
+    resolveLate({ getTracks: () => [{ stop: lateStop }] } as unknown as MediaStream);
+    expect((await pendingStart).ok).toBe(false);
+    expect(lateStop).toHaveBeenCalledTimes(1);
+
+    // 3. Hung recorder.stop() settles within stopTimeoutMs and stops mic tracks
+    const hangStop = vi.fn();
+    const hangRecorder = new VoiceSampleRecorder({
+      getUserMedia: async () =>
+        ({ getTracks: () => [{ stop: hangStop }] }) as unknown as MediaStream,
+      createRecorder: () => {
+        const instance: MediaRecorderLike = {
+          state: 'inactive',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {
+            (instance as { state: string }).state = 'recording';
+          },
+          stop() {
+            // Never fires onstop
+          },
+        };
+        return instance;
+      },
+      stopTimeoutMs: 500,
+      urlApi: null,
+    });
+    await hangRecorder.start();
+    const stopPromise = hangRecorder.stop();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await stopPromise).toBeNull();
+    expect(hangStop).toHaveBeenCalledTimes(1);
+
+    // 4. blobToBase64 encodes raw base64 without data URL prefix
+    const b64 = await blobToBase64(new Blob(['hello'], { type: 'audio/wav' }));
+    expect(b64).toBe(btoa('hello'));
+
+    // 5. normalizeVoiceProfile accepts both server and summary field names; isAdminPathname handles prefixed & stripped paths
+    expect(
+      normalizeVoiceProfile({
+        id: 'vp_0123456789abcdef',
+        name: 'Coach A',
+        mimeType: 'audio/webm',
+        sizeBytes: 2048,
+        durationSeconds: 12,
+        createdAt: '2026-12-20T00:00:00.000Z',
+        prewarmedCount: 17,
+      }),
+    ).toEqual({
+      id: 'vp_0123456789abcdef',
+      name: 'Coach A',
+      sampleMimeType: 'audio/webm',
+      sampleSizeBytes: 2048,
+      sampleDurationSeconds: 12,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      prewarmedCount: 17,
+    });
+    expect(normalizeVoiceProfile({ id: '../bad', name: 'Bad' })).toBeNull();
+    expect(isAdminPathname('/boxingmate/admin')).toBe(true);
+    expect(isAdminPathname('/boxingmate/admin/')).toBe(true);
+    expect(isAdminPathname('/admin')).toBe(true);
+    expect(isAdminPathname('/boxingmate/')).toBe(false);
+  });
+
+  it('never leaks X-Boxing-Mate-Pin or fires onUnauthorized when HybridVoiceAdapter targets external custom endpoints', async () => {
+    const seen: Array<{ url: string; pin?: string }> = [];
+    const onUnauthorized = vi.fn();
+    const fallbackAdapter: VoiceAdapter = {
+      id: 'fake-speech',
+      isSupported: () => true,
+      unlock() {},
+      async speak() {},
+      stop() {},
+    };
+
+    const customAdapter = new HybridVoiceAdapter({
+      backend: 'custom',
+      customEndpoint: 'https://thirdparty.example.com/tts',
+      getAccessPin: () => 'SECRET-MAC-PIN-4829',
+      onUnauthorized,
+      fetch: async (url, init) => {
+        seen.push({ url, pin: init?.headers?.['X-Boxing-Mate-Pin'] });
+        return { ok: false, status: 401, json: async () => ({}) };
+      },
+      fallbackAdapter,
+    });
+    await customAdapter.speak('Jab!');
+
+    const autoCustomAdapter = new HybridVoiceAdapter({
+      backend: 'auto',
+      customEndpoint: 'https://thirdparty.example.com/auto-tts',
+      getAccessPin: () => 'SECRET-MAC-PIN-4829',
+      onUnauthorized,
+      fetch: async (url, init) => {
+        seen.push({ url, pin: init?.headers?.['X-Boxing-Mate-Pin'] });
+        return { ok: false, status: 401, json: async () => ({}) };
+      },
+      fallbackAdapter,
+    });
+    await autoCustomAdapter.speak('Cross!', { persona: 'custom' });
+
+    expect(seen).toEqual([
+      { url: 'https://thirdparty.example.com/tts', pin: undefined },
+      { url: 'https://thirdparty.example.com/auto-tts', pin: undefined },
+    ]);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it('recovers cleanly across consecutive recordings when stop() fires onstop or throws synchronously, and ignores stale start() rejections', async () => {
+    // 1. Synchronous onstop does not stick stopPromise
+    let streamIdx = 0;
+    const trackStops = [vi.fn(), vi.fn()];
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    const syncRecorder = new VoiceSampleRecorder({
+      getUserMedia: async () => {
+        const idx = streamIdx++;
+        return { getTracks: () => [{ stop: trackStops[idx] }] } as unknown as MediaStream;
+      },
+      createRecorder: () => {
+        const instance: MediaRecorderLike = {
+          state: 'inactive',
+          mimeType: 'audio/webm',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {
+            (instance as { state: string }).state = 'recording';
+            instance.ondataavailable?.({
+              data: new Blob([new Uint8Array(1200)], { type: 'audio/webm' }),
+            });
+          },
+          stop() {
+            (instance as { state: string }).state = 'inactive';
+            instance.onstop?.();
+          },
+        };
+        return instance;
+      },
+      urlApi: {
+        createObjectURL: () => {
+          const url = `blob:sync-${createdUrls.length + 1}`;
+          createdUrls.push(url);
+          return url;
+        },
+        revokeObjectURL: (u) => {
+          revokedUrls.push(u);
+        },
+      },
+    });
+
+    await syncRecorder.start();
+    const first = await syncRecorder.stop();
+    await syncRecorder.start();
+    const second = await syncRecorder.stop();
+
+    expect(first?.previewUrl).toBe('blob:sync-1');
+    expect(second?.previewUrl).toBe('blob:sync-2');
+    expect(syncRecorder.isRecording()).toBe(false);
+    expect(trackStops[0]).toHaveBeenCalledTimes(1);
+    expect(trackStops[1]).toHaveBeenCalledTimes(1);
+    expect(revokedUrls).toContain('blob:sync-1');
+    syncRecorder.dispose();
+
+    // 2. Synchronous throw inside recorder.stop() also clears stopPromise cleanly
+    const throwStopTrack = [vi.fn(), vi.fn()];
+    let throwIdx = 0;
+    const throwRecorder = new VoiceSampleRecorder({
+      getUserMedia: async () => {
+        const idx = throwIdx++;
+        return { getTracks: () => [{ stop: throwStopTrack[idx] }] } as unknown as MediaStream;
+      },
+      createRecorder: () => {
+        const instance: MediaRecorderLike = {
+          state: 'inactive',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {
+            (instance as { state: string }).state = 'recording';
+          },
+          stop() {
+            throw new Error('boom');
+          },
+        };
+        return instance;
+      },
+      urlApi: null,
+    });
+    await throwRecorder.start();
+    expect(await throwRecorder.stop()).toBeNull();
+    await throwRecorder.start();
+    expect(await throwRecorder.stop()).toBeNull();
+    expect(throwStopTrack[0]).toHaveBeenCalledTimes(1);
+    expect(throwStopTrack[1]).toHaveBeenCalledTimes(1);
+
+    // 3. Stale start(A) rejection after cancel() + start(B) never clobbers B's starting lock
+    let rejectA!: (err: Error) => void;
+    let resolveB!: (stream: MediaStream) => void;
+    let gumCalls = 0;
+    const staleRecorder = new VoiceSampleRecorder({
+      getUserMedia: () => {
+        gumCalls += 1;
+        if (gumCalls === 1) {
+          return new Promise<MediaStream>((_resolve, reject) => {
+            rejectA = reject;
+          });
+        }
+        return new Promise<MediaStream>((resolve) => {
+          resolveB = resolve;
+        });
+      },
+      createRecorder: () => ({
+        state: 'inactive',
+        ondataavailable: null,
+        onstop: null,
+        onerror: null,
+        start() {},
+        stop() {},
+      }),
+      urlApi: null,
+    });
+
+    const pA = staleRecorder.start();
+    staleRecorder.cancel();
+    const pB = staleRecorder.start();
+    rejectA(new Error('stale rejection'));
+    await pA;
+
+    // While B is still pending, calling start() (C) must NOT open a 3rd getUserMedia call
+    const pC = staleRecorder.start();
+    expect(gumCalls).toBe(2);
+    expect((await pC).ok).toBe(true);
+
+    const stopB = vi.fn();
+    resolveB({ getTracks: () => [{ stop: stopB }] } as unknown as MediaStream);
+    await pB;
+    staleRecorder.dispose();
+    expect(stopB).toHaveBeenCalledTimes(1);
   });
 });

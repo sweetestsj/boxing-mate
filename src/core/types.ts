@@ -127,6 +127,28 @@ export const VOICE_BACKENDS: readonly VoiceBackend[] = Object.freeze([
 ] as const);
 
 /**
+ * Strict identifier format for server-stored voice-cloning profiles.
+ */
+export const VOICE_PROFILE_ID_REGEX = /^vp_[a-f0-9]{16}$/;
+
+export function isValidVoiceProfileId(value: unknown): value is string {
+  return typeof value === 'string' && VOICE_PROFILE_ID_REGEX.test(value);
+}
+
+/**
+ * Public metadata summary for a saved voice-cloning profile.
+ */
+export interface VoiceProfileSummary {
+  id: string;
+  name: string;
+  createdAt: string;
+  sampleMimeType: string;
+  sampleSizeBytes: number;
+  sampleDurationSeconds?: number;
+  prewarmedCount: number;
+}
+
+/**
  * Coaching cue categories emitted by the live heuristics loop.
  */
 export type CueCategory =
@@ -308,6 +330,7 @@ export interface VoiceSpeakOptions {
   volume?: number;
   interrupt?: boolean;
   customEndpoint?: string;
+  voiceProfileId?: string | null;
 }
 
 /**

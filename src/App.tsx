@@ -29,6 +29,8 @@ import {
   type VoiceAdapter,
   type VoiceBackend,
   type VoicePersonaId,
+  type VoiceProfileSummary,
+  isValidVoiceProfileId,
 } from './core/types';
 import {
   NoopVoiceAdapter,
@@ -38,6 +40,11 @@ import {
 } from './core/voice';
 import { CameraStage, type SourceMode } from './components/CameraStage';
 import { SummaryModal } from './components/SummaryModal';
+import { VoiceAdminPage } from './components/VoiceAdminPage';
+import {
+  VoiceStudioModal,
+  type VoiceStudioModalProps,
+} from './components/VoiceStudioModal';
 import {
   DemoPoseGenerator,
   renderDemoBoxerScene,
@@ -48,6 +55,18 @@ import {
   requestCameraStream,
 } from './runtime/poseTracker';
 import { RoundRecorder } from './runtime/recorder';
+import {
+  clearStoredPin,
+  deleteVoiceProfile,
+  fetchVoiceProfiles,
+  getAdminPath,
+  getCoachPath,
+  isAdminPathname,
+  loadStoredPin,
+  prewarmVoiceProfileApi,
+  saveStoredPin,
+  verifyAccessPin,
+} from './runtime/voiceApi';
 import { WakeLockManager } from './runtime/wakeLock';
 import { WebAudioBell } from './runtime/webAudioBell';
 import { HybridVoiceAdapter } from './runtime/hybridVoice';
@@ -55,6 +74,7 @@ import { HybridVoiceAdapter } from './runtime/hybridVoice';
 export interface AppProps {
   voiceAdapter?: VoiceAdapter;
   voiceAdapterFactory?: (settings: UserSettings) => VoiceAdapter;
+  voiceRecorderFactory?: VoiceStudioModalProps['recorderFactory'];
   summaryAdapter?: SummaryAdapter;
   bell?: WebAudioBell;
   wakeLock?: WakeLockManager;
@@ -64,7 +84,13 @@ export interface AppProps {
 }
 
 type ServerHealthState =
-  | { online: true; llmProvider: string; ttsProvider: string }
+  | {
+      online: true;
+      llmProvider: string;
+      ttsProvider: string;
+      pinRequired: boolean;
+      voiceCloningConfigured: boolean;
+    }
   | { online: false };
 
 const VOICE_BACKEND_LABELS: Readonly<Record<VoiceBackend, string>> = {
@@ -123,10 +149,13 @@ function parseHealthStatus(payload: unknown): ServerHealthState | null {
     tts && tts.configured === true
       ? sanitizeProviderLabel(tts.provider, 'browser')
       : 'browser';
+  const vc = isPlainRecord(payload.voiceCloning) ? payload.voiceCloning : null;
   return {
     online: true,
     llmProvider,
     ttsProvider,
+    pinRequired: payload.pinRequired === true,
+    voiceCloningConfigured: Boolean(vc && vc.configured === true),
   };
 }
 
@@ -172,6 +201,7 @@ interface VoiceQualityStatus {
 function describeVoiceQuality(
   settings: UserSettings,
   serverHealth: ServerHealthState,
+  savedVoices: VoiceProfileSummary[],
 ): VoiceQualityStatus {
   const summaryLine = serverHealth.online
     ? serverHealth.llmProvider === 'gemini'
@@ -199,6 +229,29 @@ function describeVoiceQuality(
       title: 'Basic Phone Voice (Browser Only)',
       detail:
         'Using your device built-in speech voice. Switch to Automatic in Advanced Audio for HD server voices.',
+      summaryLine,
+    };
+  }
+
+  if (settings.customVoiceProfileId) {
+    const matched = savedVoices.find(
+      (v) => v.id === settings.customVoiceProfileId,
+    );
+    const label = matched ? matched.name : 'Saved Voice';
+    if (serverHealth.online && serverHealth.voiceCloningConfigured) {
+      return {
+        tier: 'hd',
+        title: `Cloned Coach Voice (${label})`,
+        detail:
+          'Synthesizing locally on your Mac mini with cached live cues and automatic phone fallback.',
+        summaryLine,
+      };
+    }
+    return {
+      tier: 'custom',
+      title: `Cloned Voice Selected (${label})`,
+      detail:
+        'Local voice cloning server not configured — set LOCAL_VOICE_CLONE_URL in .env (uses phone voice fallback for now).',
       summaryLine,
     };
   }
@@ -272,7 +325,12 @@ function defaultNow(): number {
     : Date.now();
 }
 
-function defaultCreateVoiceAdapter(settings: UserSettings): VoiceAdapter {
+function defaultCreateVoiceAdapter(
+  settings: UserSettings,
+  getVoiceProfileId: () => string | null,
+  getAccessPin: () => string | null,
+  onUnauthorized: () => void,
+): VoiceAdapter {
   if (!settings.voiceEnabled) {
     return new NoopVoiceAdapter();
   }
@@ -280,6 +338,9 @@ function defaultCreateVoiceAdapter(settings: UserSettings): VoiceAdapter {
     backend: settings.voiceBackend,
     endpoint: resolveAppPath('api/tts', import.meta.env?.BASE_URL),
     customEndpoint: settings.customVoiceEndpoint,
+    getVoiceProfileId,
+    getAccessPin,
+    onUnauthorized,
   });
 }
 
@@ -302,6 +363,7 @@ function isHudEqual(a: HudState, b: HudState): boolean {
 export function App({
   voiceAdapter: injectedVoiceAdapter,
   voiceAdapterFactory,
+  voiceRecorderFactory,
   summaryAdapter: injectedSummaryAdapter,
   bell: injectedBell,
   wakeLock: injectedWakeLock,
@@ -310,6 +372,11 @@ export function App({
   now: injectedNow,
 }: AppProps) {
   const [settings, setSettings] = useState<UserSettings>(() => loadSettings());
+  const [viewMode, setViewMode] = useState<'coach' | 'admin'>(() =>
+    typeof window !== 'undefined' && isAdminPathname(window.location.pathname)
+      ? 'admin'
+      : 'coach',
+  );
   const [sourceMode, setSourceMode] = useState<SourceMode>(() =>
     settings.demoMode ? 'demo' : 'camera',
   );
@@ -321,9 +388,23 @@ export function App({
   const [serverHealth, setServerHealth] = useState<ServerHealthState>({
     online: false,
   });
+  const [accessPin, setAccessPin] = useState<string | null>(() => loadStoredPin());
+  const [pinUnlocked, setPinUnlocked] = useState<boolean>(false);
+  const [pinBusy, setPinBusy] = useState<boolean>(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [settingsPinInput, setSettingsPinInput] = useState<string>('');
+  const [savedVoices, setSavedVoices] = useState<VoiceProfileSummary[]>([]);
+  const [voicesLoading, setVoicesLoading] = useState<boolean>(false);
+  const [voicesError, setVoicesError] = useState<string | null>(null);
+  const [studioOpen, setStudioOpen] = useState<boolean>(false);
+  const [prewarmingId, setPrewarmingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [adminStatusMessage, setAdminStatusMessage] = useState<string | null>(null);
+
   const [advancedAudioOpen, setAdvancedAudioOpen] = useState<boolean>(
     () =>
-      settings.voiceBackend !== 'auto' || settings.voicePersona === 'custom',
+      settings.voiceBackend !== 'auto' ||
+      (settings.voicePersona === 'custom' && !settings.customVoiceProfileId),
   );
 
   const [summary, setSummary] = useState<CornermanSummary | null>(null);
@@ -367,12 +448,32 @@ export function App({
     demoGeneratorRef.current = new DemoPoseGenerator();
   }
 
+  const accessPinRef = useRef<string | null>(accessPin);
+  accessPinRef.current = accessPin;
+  const customVoiceProfileIdRef = useRef<string | null>(
+    settings.customVoiceProfileId,
+  );
+  customVoiceProfileIdRef.current = settings.customVoiceProfileId;
+
+  const handleUnauthorized = useCallback(() => {
+    clearStoredPin();
+    accessPinRef.current = null;
+    setAccessPin(null);
+    setPinUnlocked(false);
+    setSavedVoices([]);
+    setPinError('PIN required or invalid. Please unlock again.');
+  }, []);
+  const handleUnauthorizedRef = useRef(handleUnauthorized);
+  handleUnauthorizedRef.current = handleUnauthorized;
+
   const summaryAdapterRef = useRef<SummaryAdapter | null>(null);
   if (!summaryAdapterRef.current) {
     summaryAdapterRef.current =
       injectedSummaryAdapter ??
       new HttpLlmSummaryAdapter({
         endpoint: resolveAppPath('api/summary', import.meta.env?.BASE_URL),
+        getAccessPin: () => accessPinRef.current,
+        onUnauthorized: () => handleUnauthorizedRef.current(),
       });
   }
   const bellRef = useRef<WebAudioBell>(injectedBell ?? new WebAudioBell());
@@ -410,7 +511,12 @@ export function App({
       injectedVoiceAdapter ??
       (voiceAdapterFactory
         ? voiceAdapterFactory(settings)
-        : defaultCreateVoiceAdapter(settings));
+        : defaultCreateVoiceAdapter(
+            settings,
+            () => customVoiceProfileIdRef.current,
+            () => accessPinRef.current,
+            () => handleUnauthorizedRef.current(),
+          ));
   }
 
   const cameraStreamRef = useRef<MediaStream | null>(null);
@@ -449,7 +555,50 @@ export function App({
     [],
   );
 
-  // Probe server readiness (base-aware /api/health) on mount with AbortController cleanup
+  const refreshVoices = useCallback(
+    async (pinOverride?: string | null, reportErrors = true) => {
+      if (typeof globalThis.fetch !== 'function') {
+        return;
+      }
+      setVoicesLoading(true);
+      if (reportErrors) {
+        setVoicesError(null);
+      }
+      const res = await fetchVoiceProfiles(
+        pinOverride !== undefined ? pinOverride : accessPinRef.current,
+      );
+      setVoicesLoading(false);
+      if (!res.ok) {
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (reportErrors) {
+          setVoicesError(res.error);
+        }
+        return;
+      }
+      setSavedVoices(res.voices);
+      setVoicesError(null);
+    },
+    [handleUnauthorized],
+  );
+
+  // Sync viewMode with browser history navigation (/boxingmate/admin or /admin)
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    const onPopState = () => {
+      setViewMode(isAdminPathname(window.location.pathname) ? 'admin' : 'coach');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, []);
+
+  // Probe server readiness (base-aware /api/health), verify stored PIN, and fetch saved voices
   useEffect(() => {
     if (typeof globalThis.fetch !== 'function') {
       return;
@@ -476,8 +625,49 @@ export function App({
           return;
         }
         const parsed = parseHealthStatus(payload);
-        if (parsed) {
-          setServerHealth(parsed);
+        if (!parsed || !parsed.online) {
+          return;
+        }
+        setServerHealth(parsed);
+
+        if (!parsed.pinRequired) {
+          setPinUnlocked(true);
+          const voicesRes = await fetchVoiceProfiles(
+            null,
+            import.meta.env?.BASE_URL,
+            controller?.signal,
+          );
+          if (!cancelled && voicesRes.ok) {
+            setSavedVoices(voicesRes.voices);
+          }
+          return;
+        }
+
+        const storedPin = accessPinRef.current;
+        if (!storedPin) {
+          setPinUnlocked(false);
+          return;
+        }
+        const verifyRes = await verifyAccessPin(
+          storedPin,
+          import.meta.env?.BASE_URL,
+        );
+        if (cancelled) {
+          return;
+        }
+        if (verifyRes.ok) {
+          setPinUnlocked(true);
+          setPinError(null);
+          const voicesRes = await fetchVoiceProfiles(
+            storedPin,
+            import.meta.env?.BASE_URL,
+            controller?.signal,
+          );
+          if (!cancelled && voicesRes.ok) {
+            setSavedVoices(voicesRes.voices);
+          }
+        } else if (verifyRes.status === 401) {
+          handleUnauthorized();
         }
       } catch {
         if (!cancelled) {
@@ -490,7 +680,7 @@ export function App({
       cancelled = true;
       controller?.abort();
     };
-  }, []);
+  }, [handleUnauthorized]);
 
   // Rebuild VoiceAdapter only when voice settings or factory change after mount
   useEffect(() => {
@@ -509,12 +699,18 @@ export function App({
       injectedVoiceAdapter ??
       (voiceAdapterFactory
         ? voiceAdapterFactory(settings)
-        : defaultCreateVoiceAdapter(settings));
+        : defaultCreateVoiceAdapter(
+            settings,
+            () => customVoiceProfileIdRef.current,
+            () => accessPinRef.current,
+            () => handleUnauthorizedRef.current(),
+          ));
   }, [
     settings.voiceEnabled,
     settings.voicePersona,
     settings.voiceBackend,
     settings.customVoiceEndpoint,
+    settings.customVoiceProfileId,
     injectedVoiceAdapter,
     voiceAdapterFactory,
   ]);
@@ -542,14 +738,22 @@ export function App({
     }
   }, []);
 
-  // Manage camera stream and PoseTracker initialization based on sourceMode
+  // Manage camera stream and PoseTracker initialization based on sourceMode and viewMode
   useEffect(() => {
     let cancelled = false;
 
-    if (sourceMode !== 'camera') {
+    if (viewMode !== 'coach' || sourceMode !== 'camera') {
       stopCameraTracks();
-      setCameraError(null);
-      setPoseStatusMessage(null);
+      if (viewMode === 'coach') {
+        setCameraError(null);
+        setPoseStatusMessage(null);
+      }
+    }
+
+    if (viewMode !== 'coach') {
+      return () => {
+        cancelled = true;
+      };
     }
 
     if (sourceMode === 'camera') {
@@ -590,7 +794,7 @@ export function App({
     return () => {
       cancelled = true;
     };
-  }, [sourceMode, replayVideoUrl, stopCameraTracks]);
+  }, [viewMode, sourceMode, replayVideoUrl, stopCameraTracks]);
 
   // Draw initial idle Demo Mode scene on canvas when switching to Demo Mode
   useEffect(() => {
@@ -654,6 +858,7 @@ export function App({
         .speak(formatted, {
           persona: activeSettings.voicePersona,
           customEndpoint: activeSettings.customVoiceEndpoint,
+          voiceProfileId: activeSettings.customVoiceProfileId,
         })
         .catch(() => {});
     }
@@ -1093,14 +1298,143 @@ export function App({
     handleDurationChange(clamped);
   };
 
-  const handlePersonaChange = (persona: VoicePersonaId) => {
+  const handleVoiceSelectChange = (value: string) => {
+    if (isValidVoiceProfileId(value)) {
+      updateSettings((prev) => ({
+        ...prev,
+        voicePersona: 'custom',
+        customVoiceProfileId: value,
+      }));
+      return;
+    }
+    const persona = value as VoicePersonaId;
     if (persona === 'custom') {
       setAdvancedAudioOpen(true);
     }
     updateSettings((prev) => ({
       ...prev,
       voicePersona: persona,
+      customVoiceProfileId: null,
     }));
+  };
+
+  const navigateTo = (target: 'coach' | 'admin') => {
+    if (target === 'admin' && hudRef.current.phase !== 'idle') {
+      resetRoundState(settings.roundDurationSeconds);
+    }
+    setAdminStatusMessage(null);
+    setViewMode(target);
+    if (typeof window !== 'undefined' && typeof window.history?.pushState === 'function') {
+      const targetPath = target === 'admin' ? getAdminPath() : getCoachPath();
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ view: target }, '', targetPath);
+      }
+    }
+    if (target === 'admin' && serverHealth.online && (!serverHealth.pinRequired || pinUnlocked)) {
+      void refreshVoices(undefined, true);
+    }
+  };
+
+  const handleUnlockPin = async (candidate: string): Promise<boolean> => {
+    const trimmed = candidate.trim();
+    if (trimmed === '') {
+      setPinError('Enter your access PIN.');
+      return false;
+    }
+    setPinBusy(true);
+    setPinError(null);
+    const res = await verifyAccessPin(trimmed);
+    setPinBusy(false);
+    if (!res.ok) {
+      setPinError(res.error ?? 'Invalid PIN.');
+      return false;
+    }
+    saveStoredPin(trimmed);
+    accessPinRef.current = trimmed;
+    setAccessPin(trimmed);
+    setPinUnlocked(true);
+    setPinError(null);
+    setSettingsPinInput('');
+    await refreshVoices(trimmed, false);
+    return true;
+  };
+
+  const handleLockPin = () => {
+    clearStoredPin();
+    accessPinRef.current = null;
+    setAccessPin(null);
+    setPinUnlocked(false);
+    setSavedVoices([]);
+    setPinError(null);
+    setAdminStatusMessage('PIN locked. Enter your PIN to manage saved voices.');
+  };
+
+  const handlePrewarmVoice = async (profileId: string) => {
+    setPrewarmingId(profileId);
+    setAdminStatusMessage(null);
+    const res = await prewarmVoiceProfileApi(profileId, accessPinRef.current);
+    setPrewarmingId(null);
+    if (!res.ok) {
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      setAdminStatusMessage(res.error);
+      return;
+    }
+    const totalCached = res.synthesized + res.cached;
+    setSavedVoices((prev) =>
+      prev.map((v) =>
+        v.id === profileId ? { ...v, prewarmedCount: totalCached } : v,
+      ),
+    );
+    setAdminStatusMessage(
+      `Pre-warmed ${totalCached}/${res.total} cues (${res.synthesized} synthesized, ${res.cached} cached).`,
+    );
+  };
+
+  const handleDeleteVoice = async (profileId: string) => {
+    const target = savedVoices.find((v) => v.id === profileId);
+    setDeletingId(profileId);
+    setAdminStatusMessage(null);
+    const res = await deleteVoiceProfile(profileId, accessPinRef.current);
+    setDeletingId(null);
+    if (!res.ok) {
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      setAdminStatusMessage(res.error ?? 'Failed to remove voice profile.');
+      return;
+    }
+    setSavedVoices((prev) => prev.filter((v) => v.id !== profileId));
+    if (settingsRef.current.customVoiceProfileId === profileId) {
+      updateSettings((prev) => ({
+        ...prev,
+        customVoiceProfileId: null,
+        voicePersona: 'default_male',
+      }));
+    }
+    setAdminStatusMessage(
+      target ? `Removed "${target.name}" and its cached clips.` : 'Voice profile removed.',
+    );
+  };
+
+  const handleStudioSaved = (
+    profile: VoiceProfileSummary,
+    statusMessage: string,
+  ) => {
+    setStudioOpen(false);
+    setSavedVoices((prev) => {
+      const filtered = prev.filter((v) => v.id !== profile.id);
+      return [...filtered, profile];
+    });
+    updateSettings((prev) => ({
+      ...prev,
+      voicePersona: 'custom',
+      customVoiceProfileId: profile.id,
+    }));
+    setAdminStatusMessage(statusMessage);
   };
 
   const handleSourceModeChange = (mode: SourceMode) => {
@@ -1128,11 +1462,21 @@ export function App({
     setReplayVideoUrl(nextUrl);
   };
 
-  const handleTestVoice = () => {
-    if (!settings.voiceEnabled || !voiceRef.current) {
+  const handleTestVoice = (profileIdOverride?: string | null) => {
+    if (!settings.voiceEnabled && profileIdOverride === undefined) {
+      return;
+    }
+    if (!voiceRef.current) {
       return;
     }
     voiceRef.current.unlock();
+    const effectiveProfileId =
+      profileIdOverride !== undefined
+        ? profileIdOverride
+        : settings.customVoiceProfileId;
+    const effectivePersona: VoicePersonaId = effectiveProfileId
+      ? 'custom'
+      : settings.voicePersona;
     const previewCue = formatCueForPersona(
       {
         id: 'voice-preview',
@@ -1142,19 +1486,22 @@ export function App({
         timestampMs: 0,
         issueKey: 'good_rhythm',
       },
-      settings.voicePersona,
+      effectivePersona,
     );
     void Promise.resolve(
       voiceRef.current.speak(previewCue, {
-        persona: settings.voicePersona,
+        persona: effectivePersona,
         customEndpoint: settings.customVoiceEndpoint,
+        voiceProfileId: effectiveProfileId,
       }),
     ).catch(() => {});
   };
 
   const showCustomEndpointInput =
     settings.voiceBackend === 'custom' ||
-    (settings.voiceBackend === 'auto' && settings.voicePersona === 'custom');
+    (settings.voiceBackend === 'auto' &&
+      settings.voicePersona === 'custom' &&
+      !settings.customVoiceProfileId);
   const hasInvalidCustomEndpoint =
     showCustomEndpointInput &&
     settings.customVoiceEndpoint.trim() !== '' &&
@@ -1167,7 +1514,17 @@ export function App({
     ? VOICE_PERSONAS[settings.voicePersona]
     : VOICE_PERSONAS.default_male;
 
-  const voiceQuality = describeVoiceQuality(settings, serverHealth);
+  const activeClonedProfile = settings.customVoiceProfileId
+    ? savedVoices.find((v) => v.id === settings.customVoiceProfileId) ?? null
+    : null;
+  const activeVoiceBadgeName = activeClonedProfile
+    ? activeClonedProfile.name
+    : activePersonaDef.name;
+  const voiceSelectValue = activeClonedProfile
+    ? activeClonedProfile.id
+    : settings.voicePersona;
+
+  const voiceQuality = describeVoiceQuality(settings, serverHealth, savedVoices);
 
   const currentDurationMinutes = Math.floor(settings.roundDurationSeconds / 60);
   const currentDurationSeconds = settings.roundDurationSeconds % 60;
@@ -1180,6 +1537,54 @@ export function App({
     hud.phase === 'active' ||
     hud.phase === 'paused';
 
+  const pinRequired = serverHealth.online && serverHealth.pinRequired;
+  const voiceCloningConfigured =
+    serverHealth.online && serverHealth.voiceCloningConfigured;
+
+  if (viewMode === 'admin') {
+    return (
+      <>
+        <VoiceAdminPage
+          voices={savedVoices}
+          voicesLoading={voicesLoading}
+          voicesError={voicesError}
+          activeProfileId={settings.customVoiceProfileId}
+          voiceCloningConfigured={voiceCloningConfigured}
+          serverOnline={serverHealth.online}
+          pinRequired={pinRequired}
+          pinUnlocked={pinUnlocked}
+          pinBusy={pinBusy}
+          pinError={pinError}
+          prewarmingId={prewarmingId}
+          deletingId={deletingId}
+          statusMessage={adminStatusMessage}
+          onBack={() => navigateTo('coach')}
+          onUnlockPin={handleUnlockPin}
+          onLockPin={handleLockPin}
+          onRefreshVoices={() => void refreshVoices(undefined, true)}
+          onUseVoice={(id) => {
+            handleVoiceSelectChange(id);
+            setAdminStatusMessage('Active coach voice updated.');
+          }}
+          onTestVoice={(id) => handleTestVoice(id)}
+          onPrewarmVoice={handlePrewarmVoice}
+          onDeleteVoice={handleDeleteVoice}
+          onOpenStudio={() => setStudioOpen(true)}
+        />
+        {studioOpen && (
+          <VoiceStudioModal
+            voiceCloningConfigured={voiceCloningConfigured}
+            accessPin={accessPin}
+            recorderFactory={voiceRecorderFactory}
+            onUnauthorized={handleUnauthorized}
+            onClose={() => setStudioOpen(false)}
+            onSaved={handleStudioSaved}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <main className="app-shell">
       <header className="top-bar">
@@ -1187,7 +1592,16 @@ export function App({
           <h1 className="app-title">Boxing Mate</h1>
           <p className="app-subtitle">On-device real-time cornerman</p>
         </div>
-        <span className="persona-badge">{activePersonaDef.name}</span>
+        <div className="top-bar-actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-compact"
+            onClick={() => navigateTo('admin')}
+          >
+            Voice Admin
+          </button>
+          <span className="persona-badge">{activeVoiceBadgeName}</span>
+        </div>
       </header>
 
       <CameraStage
@@ -1337,29 +1751,122 @@ export function App({
                 <select
                   id="persona-select"
                   className="select-input"
-                  value={settings.voicePersona}
+                  value={voiceSelectValue}
                   onChange={(event) =>
-                    handlePersonaChange(event.target.value as VoicePersonaId)
+                    handleVoiceSelectChange(event.target.value)
                   }
                 >
-                  {VOICE_PERSONA_LIST.map((persona) => (
-                    <option key={persona.id} value={persona.id}>
-                      {persona.name}
-                    </option>
-                  ))}
+                  <optgroup label="Built-in Coaches">
+                    {VOICE_PERSONA_LIST.map((persona) => (
+                      <option key={persona.id} value={persona.id}>
+                        {persona.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {savedVoices.length > 0 && (
+                    <optgroup label="Cloned Voices">
+                      {savedVoices.map((profile) => (
+                        <option key={profile.id} value={profile.id}>
+                          {profile.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
                 <button
                   type="button"
                   className="btn btn-secondary btn-compact"
                   disabled={!settings.voiceEnabled}
-                  onClick={handleTestVoice}
+                  onClick={() => handleTestVoice()}
                 >
                   Test Voice
                 </button>
               </div>
             </div>
-            <p className="persona-description">{activePersonaDef.description}</p>
+            <p className="persona-description">
+              {activeClonedProfile
+                ? `Cloned voice profile (${activeClonedProfile.name}). Manage or pre-warm cues in Voice Admin.`
+                : activePersonaDef.description}
+            </p>
+            <div className="voice-quick-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-compact"
+                disabled={pinRequired && !pinUnlocked}
+                onClick={() => setStudioOpen(true)}
+              >
+                + Record Voice
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-compact"
+                onClick={() => navigateTo('admin')}
+              >
+                Voice Admin
+              </button>
+            </div>
           </div>
+
+          {pinRequired && (
+            <div className="voice-status-card" aria-label="Funnel PIN access">
+              {!pinUnlocked ? (
+                <form
+                  className="pin-unlock-form"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleUnlockPin(settingsPinInput);
+                  }}
+                >
+                  <div className="voice-status-title">Unlock PIN</div>
+                  <p className="voice-status-detail">
+                    Enter your server PIN to enable HD voices, AI summaries, and Voice Studio.
+                  </p>
+                  <div className="pin-unlock-row">
+                    <input
+                      type="password"
+                      className="text-input pin-input"
+                      aria-label="Funnel PIN"
+                      placeholder="Enter PIN"
+                      value={settingsPinInput}
+                      disabled={pinBusy}
+                      onChange={(event) =>
+                        setSettingsPinInput(event.target.value)
+                      }
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-compact"
+                      disabled={pinBusy || settingsPinInput.trim() === ''}
+                    >
+                      {pinBusy ? 'Checking…' : 'Unlock'}
+                    </button>
+                  </div>
+                  {pinError && (
+                    <span className="input-hint-error" role="alert">
+                      {pinError}
+                    </span>
+                  )}
+                </form>
+              ) : (
+                <div className="setting-row">
+                  <span className="setting-label">PIN Unlocked</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-compact"
+                    onClick={handleLockPin}
+                  >
+                    Lock
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {adminStatusMessage && (
+            <div className="admin-feedback-banner" role="status">
+              {adminStatusMessage}
+            </div>
+          )}
 
           <div
             className={`voice-status-card voice-status-card-${voiceQuality.tier}`}
@@ -1496,6 +2003,17 @@ export function App({
           recordedVideoUrl={recordedVideoUrl}
           onNextRound={() => resetRoundState(settings.roundDurationSeconds)}
           onDone={() => resetRoundState(settings.roundDurationSeconds)}
+        />
+      )}
+
+      {studioOpen && (
+        <VoiceStudioModal
+          voiceCloningConfigured={voiceCloningConfigured}
+          accessPin={accessPin}
+          recorderFactory={voiceRecorderFactory}
+          onUnauthorized={handleUnauthorized}
+          onClose={() => setStudioOpen(false)}
+          onSaved={handleStudioSaved}
         />
       )}
     </main>
