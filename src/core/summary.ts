@@ -902,6 +902,8 @@ export class DeterministicSummaryAdapter implements SummaryAdapter {
 export interface HttpLlmSummaryAdapterOptions {
   endpoint?: string;
   apiKey?: string;
+  getAccessPin?: () => string | null;
+  onUnauthorized?: () => void;
   fetch?: FetchLike;
   timeoutMs?: number;
   fallbackAdapter?: SummaryAdapter;
@@ -935,6 +937,8 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
   readonly id = 'http-llm';
   private readonly endpoint: string;
   private readonly apiKey?: string;
+  private readonly getAccessPin?: () => string | null;
+  private readonly onUnauthorized?: () => void;
   private readonly fetchFn?: FetchLike;
   private readonly timeoutMs: number;
   private readonly fallbackAdapter: SummaryAdapter;
@@ -942,6 +946,8 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
   constructor(options?: HttpLlmSummaryAdapterOptions) {
     this.endpoint = sanitizeCustomVoiceEndpoint(options?.endpoint ?? '');
     this.apiKey = options?.apiKey;
+    this.getAccessPin = options?.getAccessPin;
+    this.onUnauthorized = options?.onUnauthorized;
     this.fetchFn =
       options?.fetch ??
       (typeof globalThis.fetch === 'function'
@@ -986,6 +992,14 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
       if (this.apiKey) {
         headers.Authorization = `Bearer ${this.apiKey}`;
       }
+      const rawPin = this.getAccessPin?.();
+      if (
+        typeof rawPin === 'string' &&
+        !CONTROL_CHAR_RE.test(rawPin) &&
+        rawPin.trim() !== ''
+      ) {
+        headers['X-Boxing-Mate-Pin'] = rawPin.trim();
+      }
 
       const response = await Promise.race([
         this.fetchFn(targetEndpoint, {
@@ -1001,6 +1015,9 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
       ]);
 
       if (!response.ok) {
+        if (response.status === 401) {
+          this.onUnauthorized?.();
+        }
         return this.fallbackAdapter.generateSummary(request);
       }
 

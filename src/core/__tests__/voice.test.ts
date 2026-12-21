@@ -450,4 +450,45 @@ describe('HttpTtsVoiceAdapter', () => {
       'Fallback cue text',
     );
   });
+
+  it('sends valid voiceProfileId and X-Boxing-Mate-Pin header and triggers onUnauthorized on 401', async () => {
+    const calls: Array<{ headers?: Record<string, string>; body?: string }> = [];
+    const onUnauthorized = vi.fn();
+    let activePin: string | null = '  4829  ';
+
+    const adapter = new HttpTtsVoiceAdapter({
+      endpoint: '/boxingmate/api/tts',
+      getAccessPin: () => activePin,
+      onUnauthorized,
+      fetch: async (_url, init) => {
+        calls.push({ headers: init?.headers, body: init?.body });
+        if (calls.length === 2) {
+          return { ok: false, status: 401, json: async () => ({}) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+
+    await adapter.speak('Snap the jab!', {
+      persona: 'custom',
+      voiceProfileId: 'vp_0123456789abcdef',
+    });
+    expect(calls[0].headers?.['X-Boxing-Mate-Pin']).toBe('4829');
+    expect(JSON.parse(calls[0].body ?? '{}').voiceProfileId).toBe(
+      'vp_0123456789abcdef',
+    );
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    // Control-char PIN omitted and invalid voiceProfileId omitted; 401 invokes onUnauthorized
+    activePin = '4829\n';
+    await expect(
+      adapter.speak('Guard high!', {
+        persona: 'custom',
+        voiceProfileId: '../evil',
+      }),
+    ).rejects.toThrow('401');
+    expect(calls[1].headers?.['X-Boxing-Mate-Pin']).toBeUndefined();
+    expect(JSON.parse(calls[1].body ?? '{}').voiceProfileId).toBeUndefined();
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
 });

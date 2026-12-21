@@ -1,10 +1,11 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { SETTINGS_STORAGE_KEY } from '../core/settings';
+import { PIN_STORAGE_KEY, SETTINGS_STORAGE_KEY } from '../core/settings';
 import type { SummaryAdapter, VoiceAdapter } from '../core/types';
 import { PoseTracker } from '../runtime/poseTracker';
-import { RoundRecorder } from '../runtime/recorder';
+import { RoundRecorder, type MediaRecorderLike } from '../runtime/recorder';
+import { VoiceSampleRecorder } from '../runtime/voiceRecorder';
 import { WebAudioBell } from '../runtime/webAudioBell';
 
 function createStubCanvas2dContext(): CanvasRenderingContext2D {
@@ -825,5 +826,308 @@ describe('Boxing Mate Vertical Slice Integration', () => {
     expect(screen.getByLabelText('Voice quality status')).toHaveTextContent(
       'Round Breakdown: AI Cornerman (OpenAI)',
     );
+  });
+
+  it('supports direct /boxingmate/admin routing, PIN unlock/lock persistence, Voice Studio record + consent + save + prewarm, Cloned Voices picker, and confirmed removal resetting active voice', async () => {
+    vi.stubEnv('BASE_URL', '/boxingmate/');
+    window.history.pushState({}, '', '/boxingmate/admin');
+
+    const storedVoices: Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      sizeBytes: number;
+      durationSeconds: number;
+      createdAt: string;
+      prewarmedCount: number;
+    }> = [];
+
+    const expectedPin = '4829';
+    const seenAuthHeaders: Array<string | undefined> = [];
+    let force401 = false;
+
+    const fetchMock = vi.fn(
+      async (input: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+        const method = init?.method ?? 'GET';
+        const pinHeader = init?.headers?.['X-Boxing-Mate-Pin'];
+        if (input !== '/boxingmate/api/health') {
+          seenAuthHeaders.push(pinHeader);
+        }
+
+        if (input === '/boxingmate/api/health') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              port: 5852,
+              basePath: '/boxingmate',
+              llm: { configured: false, provider: 'none' },
+              tts: { configured: false, provider: 'none' },
+              pinRequired: true,
+              voiceCloning: { configured: true, provider: 'local' },
+            }),
+          };
+        }
+
+        if (input === '/boxingmate/api/auth/verify' && method === 'POST') {
+          const parsed = JSON.parse(init?.body ?? '{}') as { pin?: string };
+          if (parsed.pin === expectedPin || pinHeader === expectedPin) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ ok: true, pinRequired: true }),
+            };
+          }
+          return {
+            ok: false,
+            status: 401,
+            headers: new Headers(),
+            json: async () => ({ error: 'Invalid PIN.' }),
+          };
+        }
+
+        if (force401 || pinHeader !== expectedPin) {
+          return {
+            ok: false,
+            status: 401,
+            json: async () => ({ error: 'Invalid or missing PIN.' }),
+          };
+        }
+
+        if (input === '/boxingmate/api/voices' && method === 'GET') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ voices: [...storedVoices] }),
+          };
+        }
+
+        if (input === '/boxingmate/api/voices' && method === 'POST') {
+          const body = JSON.parse(init?.body ?? '{}') as {
+            name: string;
+            consent: boolean;
+            mimeType: string;
+            audioBase64: string;
+            durationSeconds?: number;
+          };
+          expect(body.consent).toBe(true);
+          expect(body.audioBase64.length).toBeGreaterThan(100);
+          const created = {
+            id: 'vp_abcdef0123456789',
+            name: body.name,
+            mimeType: body.mimeType,
+            sizeBytes: 2048,
+            durationSeconds: body.durationSeconds ?? 12,
+            createdAt: '2026-12-20T00:00:00.000Z',
+            prewarmedCount: 0,
+          };
+          storedVoices.push(created);
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({ voice: created }),
+          };
+        }
+
+        if (
+          input === '/boxingmate/api/voices/vp_abcdef0123456789/prewarm' &&
+          method === 'POST'
+        ) {
+          storedVoices[0].prewarmedCount = 17;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              profileId: 'vp_abcdef0123456789',
+              synthesized: 17,
+              cached: 0,
+              total: 17,
+            }),
+          };
+        }
+
+        if (
+          input === '/boxingmate/api/voices/vp_abcdef0123456789' &&
+          method === 'DELETE'
+        ) {
+          storedVoices.length = 0;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, id: 'vp_abcdef0123456789' }),
+          };
+        }
+
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const stopTrack = vi.fn();
+    const revokedUrls: string[] = [];
+    const recorderFactory = (callbacks: {
+      onTick: (elapsedSeconds: number) => void;
+      onAutoStop: (result: {
+        blob: Blob;
+        mimeType: string;
+        durationSeconds: number;
+        previewUrl: string | null;
+      } | null) => void;
+    }) =>
+      new VoiceSampleRecorder({
+        getUserMedia: async () =>
+          ({ getTracks: () => [{ stop: stopTrack }] }) as unknown as MediaStream,
+        isTypeSupported: (mime) => mime === 'audio/webm',
+        createRecorder: () => {
+          const instance: MediaRecorderLike = {
+            state: 'inactive',
+            mimeType: 'audio/webm',
+            ondataavailable: null,
+            onstop: null,
+            onerror: null,
+            start() {
+              (instance as { state: string }).state = 'recording';
+              instance.ondataavailable?.({
+                data: new Blob([new Uint8Array(1500)], { type: 'audio/webm' }),
+              });
+            },
+            stop() {
+              (instance as { state: string }).state = 'inactive';
+              instance.onstop?.();
+            },
+          };
+          return instance;
+        },
+        urlApi: {
+          createObjectURL: () => 'blob:studio-preview',
+          revokeObjectURL: (u) => {
+            revokedUrls.push(u);
+          },
+        },
+        onTick: callbacks.onTick,
+        onAutoStop: callbacks.onAutoStop,
+      });
+
+    render(<App voiceRecorderFactory={recorderFactory} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    // Direct /boxingmate/admin renders Voice Admin locked by Funnel PIN
+    expect(screen.getByRole('heading', { name: 'Voice Admin' })).toBeInTheDocument();
+    expect(screen.getByText('Local Voice Cloning: Ready')).toBeInTheDocument();
+    expect(screen.getByText('Funnel PIN Required')).toBeInTheDocument();
+
+    // Unlock with wrong PIN -> shows error
+    fireEvent.change(screen.getByLabelText('Access PIN'), {
+      target: { value: '0000' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('Invalid PIN.');
+
+    // Unlock with valid PIN -> persists in localStorage & shows saved list
+    fireEvent.change(screen.getByLabelText('Access PIN'), {
+      target: { value: expectedPin },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(localStorage.getItem(PIN_STORAGE_KEY)).toBe(expectedPin);
+    expect(screen.getByText('Saved Voice Profiles (0)')).toBeInTheDocument();
+
+    // Open Voice Studio modal
+    fireEvent.click(screen.getAllByRole('button', { name: '+ Record / Add Voice' })[0]);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByText(/High-Energy 20s Boxing Script/i)).toBeInTheDocument();
+
+    // Fill name, record sample, stop -> preview + mic track stopped
+    fireEvent.change(screen.getByPlaceholderText('e.g., Coach Marcus'), {
+      target: { value: 'Coach Marcus' },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Record Sample' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Stop Recording' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText('Listen back preview')).toHaveAttribute(
+      'src',
+      'blob:studio-preview',
+    );
+
+    // Require consent checkbox before saving
+    fireEvent.click(screen.getByRole('button', { name: 'Save & Pre-Warm' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('permission');
+
+    fireEvent.click(screen.getByRole('checkbox'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save & Pre-Warm' }));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    // Modal closed, preview ObjectURL revoked, profile listed & active with 17/17 pre-warmed cues
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(revokedUrls).toContain('blob:studio-preview');
+    expect(screen.getByText('Coach Marcus')).toBeInTheDocument();
+    expect(screen.getByText(/Pre-warmed 17 \/ 17/)).toBeInTheDocument();
+    expect(screen.getByText('Active')).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem(SETTINGS_STORAGE_KEY) ?? '{}').customVoiceProfileId).toBe(
+      'vp_abcdef0123456789',
+    );
+
+    // Navigate back to Coach view -> Cloned Voices optgroup appears & is selected
+    fireEvent.click(screen.getByRole('button', { name: '← Back to Coach' }));
+    expect(window.location.pathname).toBe('/boxingmate/');
+    const coachSelect = screen.getByLabelText('Voice Coach') as HTMLSelectElement;
+    expect(coachSelect.value).toBe('vp_abcdef0123456789');
+    expect(screen.getByRole('group', { name: 'Cloned Voices' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Voice quality status')).toHaveTextContent(
+      'Cloned Coach Voice (Coach Marcus)',
+    );
+
+    // Navigate back to Voice Admin via header button, test inline Remove confirmation resetting active voice
+    fireEvent.click(screen.getAllByRole('button', { name: 'Voice Admin' })[0]);
+    expect(window.location.pathname).toBe('/boxingmate/admin');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    expect(
+      screen.getByText(
+        /Remove Coach Marcus\? This permanently deletes their voice sample and cached audio clips\./,
+      ),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm Remove' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+
+    expect(screen.queryByText('Coach Marcus')).not.toBeInTheDocument();
+    const afterDeleteSettings = JSON.parse(
+      localStorage.getItem(SETTINGS_STORAGE_KEY) ?? '{}',
+    ) as { customVoiceProfileId: string | null; voicePersona: string };
+    expect(afterDeleteSettings.customVoiceProfileId).toBeNull();
+    expect(afterDeleteSettings.voicePersona).toBe('default_male');
+
+    // 401 clears stored PIN cleanly
+    force401 = true;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(localStorage.getItem(PIN_STORAGE_KEY)).toBeNull();
+    expect(screen.getByText('Funnel PIN Required')).toBeInTheDocument();
+    expect(seenAuthHeaders.includes(expectedPin)).toBe(true);
+
+    // Reset URL for subsequent tests
+    window.history.pushState({}, '', '/');
   });
 });

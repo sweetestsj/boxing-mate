@@ -842,4 +842,49 @@ describe('HttpLlmSummaryAdapter', () => {
     expect(singleIdleSummary.improvements[0]).toContain('1 time');
     expect(singleIdleSummary.improvements[0]).not.toContain('1 times');
   });
+
+  it('sends X-Boxing-Mate-Pin header from HttpLlmSummaryAdapter and triggers onUnauthorized on 401 fallback', async () => {
+    const seenHeaders: Array<Record<string, string> | undefined> = [];
+    const onUnauthorized = vi.fn();
+    let pin: string | null = '7777';
+
+    const adapter = new HttpLlmSummaryAdapter({
+      endpoint: '/boxingmate/api/summary',
+      getAccessPin: () => pin,
+      onUnauthorized,
+      fetch: async (_url, init) => {
+        seenHeaders.push(init?.headers);
+        if (seenHeaders.length === 2) {
+          return { ok: false, status: 401, json: async () => ({}) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            headline: 'Sharp Round (A)',
+            spokenText: 'Great work out there.',
+            strengths: ['Crisp jab'],
+            improvements: ['Slip after combos'],
+          }),
+        };
+      },
+    });
+
+    const okSummary = await adapter.generateSummary({
+      telemetry: makeTelemetry(),
+      persona: 'default_male',
+    });
+    expect(okSummary.source).toBe('llm');
+    expect(seenHeaders[0]?.['X-Boxing-Mate-Pin']).toBe('7777');
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    pin = 'bad\n';
+    const fallbackSummary = await adapter.generateSummary({
+      telemetry: makeTelemetry(),
+      persona: 'default_male',
+    });
+    expect(fallbackSummary.source).toBe('deterministic');
+    expect(seenHeaders[1]?.['X-Boxing-Mate-Pin']).toBeUndefined();
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+  });
 });
