@@ -460,6 +460,7 @@ export function App({
     accessPinRef.current = null;
     setAccessPin(null);
     setPinUnlocked(false);
+    setSavedVoices([]);
     setPinError('PIN required or invalid. Please unlock again.');
   }, []);
   const handleUnauthorizedRef = useRef(handleUnauthorized);

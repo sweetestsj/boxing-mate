@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import type { VoiceProfileSummary } from '../core/types';
 import { getPrewarmTargetCount } from '../runtime/voiceApi';
 
@@ -76,6 +76,7 @@ export function VoiceAdminPage({
 }: VoiceAdminPageProps) {
   const [pinInput, setPinInput] = useState('');
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const busyActionRef = useRef(false);
   const prewarmTarget = getPrewarmTargetCount();
   const isLocked = pinRequired && !pinUnlocked;
 
@@ -87,9 +88,29 @@ export function VoiceAdminPage({
     }
   };
 
+  const handlePrewarm = async (profileId: string) => {
+    if (busyActionRef.current) {
+      return;
+    }
+    busyActionRef.current = true;
+    try {
+      await onPrewarmVoice(profileId);
+    } finally {
+      busyActionRef.current = false;
+    }
+  };
+
   const handleConfirmDelete = async (profileId: string) => {
-    await onDeleteVoice(profileId);
-    setConfirmRemoveId(null);
+    if (busyActionRef.current) {
+      return;
+    }
+    busyActionRef.current = true;
+    try {
+      await onDeleteVoice(profileId);
+      setConfirmRemoveId(null);
+    } finally {
+      busyActionRef.current = false;
+    }
   };
 
   return (
@@ -272,7 +293,7 @@ export function VoiceAdminPage({
                         type="button"
                         className="btn btn-secondary btn-compact"
                         disabled={isPrewarming || prewarmingId !== null}
-                        onClick={() => void onPrewarmVoice(profile.id)}
+                        onClick={() => void handlePrewarm(profile.id)}
                       >
                         {isPrewarming ? 'Pre-Warming…' : 'Pre-Warm'}
                       </button>

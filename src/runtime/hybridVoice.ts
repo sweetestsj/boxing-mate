@@ -1,4 +1,4 @@
-import { resolveAppPath } from '../core/apiPath';
+import { isRelativeBackendEndpoint, resolveAppPath } from '../core/apiPath';
 import { sanitizeCustomVoiceEndpoint } from '../core/settings';
 import {
   isValidVoiceProfileId,
@@ -371,10 +371,11 @@ export class HybridVoiceAdapter implements VoiceAdapter {
 
     if (endpoint !== null) {
       let playedHttpAudio = false;
+      const allowPinAuth = isRelativeBackendEndpoint(endpoint);
       const httpAdapter = new HttpTtsVoiceAdapter({
         endpoint,
-        getAccessPin: this.getAccessPin,
-        onUnauthorized: this.onUnauthorized,
+        getAccessPin: allowPinAuth ? this.getAccessPin : undefined,
+        onUnauthorized: allowPinAuth ? this.onUnauthorized : undefined,
         fetch: this.fetchFn,
         timeoutMs: this.timeoutMs,
         onAudioPayload: async (audio) => {

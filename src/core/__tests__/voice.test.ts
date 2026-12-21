@@ -491,4 +491,30 @@ describe('HttpTtsVoiceAdapter', () => {
     expect(JSON.parse(calls[1].body ?? '{}').voiceProfileId).toBeUndefined();
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
+
+  it('never leaks X-Boxing-Mate-Pin or triggers onUnauthorized for external third-party TTS URLs', async () => {
+    const calls: Array<{ url: string; headers?: Record<string, string> }> = [];
+    const onUnauthorized = vi.fn();
+    const adapter = new HttpTtsVoiceAdapter({
+      endpoint: 'https://thirdparty.example.com/direct-tts',
+      getAccessPin: () => 'SECRET-MAC-PIN-4829',
+      onUnauthorized,
+      fetch: async (url, init) => {
+        calls.push({ url, headers: init?.headers });
+        return { ok: false, status: 401, json: async () => ({}) };
+      },
+    });
+
+    await expect(adapter.speak('Hands up')).rejects.toThrow('401');
+    await expect(
+      adapter.speak('Move head', {
+        customEndpoint: 'https://other.example.com/override-tts',
+      }),
+    ).rejects.toThrow('401');
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0].headers?.['X-Boxing-Mate-Pin']).toBeUndefined();
+    expect(calls[1].headers?.['X-Boxing-Mate-Pin']).toBeUndefined();
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
 });

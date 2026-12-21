@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react';
 import type { VoiceProfileSummary } from '../core/types';
 import {
   BOXING_VOICE_SCRIPT,
@@ -104,8 +110,9 @@ export function VoiceStudioModal({
   const recorderRef = useRef<VoiceSampleRecorder | null>(null);
   const uploadObjectUrlRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
+  const savingRef = useRef(false);
 
-  const revokeUploadPreview = () => {
+  const revokeUploadPreview = useCallback(() => {
     if (
       uploadObjectUrlRef.current &&
       typeof URL !== 'undefined' &&
@@ -114,58 +121,62 @@ export function VoiceStudioModal({
       URL.revokeObjectURL(uploadObjectUrlRef.current);
       uploadObjectUrlRef.current = null;
     }
-  };
+  }, []);
 
-  if (!recorderRef.current) {
-    const callbacks = {
-      onTick: (seconds: number) => {
-        if (mountedRef.current) {
-          setElapsedSeconds(seconds);
-        }
-      },
-      onAutoStop: (
-        result: {
-          blob: Blob;
-          mimeType: string;
-          durationSeconds: number;
-          previewUrl: string | null;
-        } | null,
-      ) => {
-        if (!mountedRef.current) {
-          return;
-        }
-        setRecording(false);
-        if (result) {
-          revokeUploadPreview();
-          setSampleBlob(result.blob);
-          setSampleMimeType(result.mimeType);
-          setSampleDurationSeconds(result.durationSeconds);
-          setPreviewUrl(result.previewUrl);
-          setSampleSourceLabel(
-            `Recorded ${result.durationSeconds}s (${formatSizeMb(result.blob.size)})`,
-          );
-        }
-      },
-    };
-    recorderRef.current = recorderFactory
-      ? recorderFactory(callbacks)
-      : new VoiceSampleRecorder(callbacks);
-  }
+  const getRecorder = useCallback((): VoiceSampleRecorder => {
+    if (!recorderRef.current) {
+      const callbacks = {
+        onTick: (seconds: number) => {
+          if (mountedRef.current) {
+            setElapsedSeconds(seconds);
+          }
+        },
+        onAutoStop: (
+          result: {
+            blob: Blob;
+            mimeType: string;
+            durationSeconds: number;
+            previewUrl: string | null;
+          } | null,
+        ) => {
+          if (!mountedRef.current) {
+            return;
+          }
+          setRecording(false);
+          if (result) {
+            revokeUploadPreview();
+            setSampleBlob(result.blob);
+            setSampleMimeType(result.mimeType);
+            setSampleDurationSeconds(result.durationSeconds);
+            setPreviewUrl(result.previewUrl);
+            setSampleSourceLabel(
+              `Recorded ${result.durationSeconds}s (${formatSizeMb(result.blob.size)})`,
+            );
+          }
+        },
+      };
+      recorderRef.current = recorderFactory
+        ? recorderFactory(callbacks)
+        : new VoiceSampleRecorder(callbacks);
+    }
+    return recorderRef.current;
+  }, [recorderFactory, revokeUploadPreview]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       recorderRef.current?.dispose();
+      recorderRef.current = null;
       revokeUploadPreview();
     };
-  }, []);
+  }, [revokeUploadPreview]);
 
   const handleToggleRecording = async () => {
-    const recorder = recorderRef.current;
-    if (!recorder || saving) {
+    if (savingRef.current || saving) {
       return;
     }
+    const recorder = getRecorder();
     setError(null);
 
     if (recording) {
@@ -219,12 +230,10 @@ export function VoiceStudioModal({
     }
     setError(null);
 
-    if (recording) {
-      recorderRef.current?.cancel();
-      setRecording(false);
-    } else {
-      recorderRef.current?.revoke();
-    }
+    // Always cancel to abort any pending getUserMedia request as well as active recording / preview URL
+    recorderRef.current?.cancel();
+    setRecording(false);
+    setElapsedSeconds(0);
 
     const mime = inferUploadMimeType(file);
     if (!mime) {
@@ -260,6 +269,9 @@ export function VoiceStudioModal({
   };
 
   const handleSave = async () => {
+    if (savingRef.current) {
+      return;
+    }
     setError(null);
     const trimmedName = name.trim();
     if (trimmedName.length < 1 || trimmedName.length > 40) {
@@ -283,11 +295,15 @@ export function VoiceStudioModal({
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     setSavingStep('Saving voice profile…');
 
     try {
       const audioBase64 = await blobToBase64(sampleBlob);
+      if (!mountedRef.current) {
+        return;
+      }
       const createRes = await createVoiceProfile(
         {
           name: trimmedName,
@@ -298,6 +314,9 @@ export function VoiceStudioModal({
         },
         accessPin,
       );
+      if (!mountedRef.current) {
+        return;
+      }
 
       if (!createRes.ok) {
         if (createRes.status === 401) {
@@ -305,9 +324,7 @@ export function VoiceStudioModal({
           onClose();
           return;
         }
-        if (mountedRef.current) {
-          setError(createRes.error);
-        }
+        setError(createRes.error);
         return;
       }
 
@@ -315,13 +332,14 @@ export function VoiceStudioModal({
       let statusMessage = `Saved "${savedProfile.name}".`;
 
       if (voiceCloningConfigured) {
-        if (mountedRef.current) {
-          setSavingStep('Pre-warming live coaching cues…');
-        }
+        setSavingStep('Pre-warming live coaching cues…');
         const prewarmRes = await prewarmVoiceProfileApi(
           savedProfile.id,
           accessPin,
         );
+        if (!mountedRef.current) {
+          return;
+        }
         if (prewarmRes.ok) {
           savedProfile = {
             ...savedProfile,
@@ -345,6 +363,7 @@ export function VoiceStudioModal({
         setError('Unable to encode or upload the voice sample.');
       }
     } finally {
+      savingRef.current = false;
       if (mountedRef.current) {
         setSaving(false);
         setSavingStep(null);
@@ -353,10 +372,11 @@ export function VoiceStudioModal({
   };
 
   const handleClose = () => {
-    if (saving) {
+    if (savingRef.current || saving) {
       return;
     }
     recorderRef.current?.dispose();
+    recorderRef.current = null;
     revokeUploadPreview();
     onClose();
   };

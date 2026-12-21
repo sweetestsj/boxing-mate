@@ -147,3 +147,17 @@ export function resolveAppPath(
   const resolved = `${normalizedBase}${cleanPathPart}${suffix}`;
   return resolved.length <= MAX_PATH_LENGTH ? resolved : normalizedBase;
 }
+
+/**
+ * Returns true only for single-slash relative app-backend paths (e.g. `/boxingmate/api/tts`),
+ * excluding protocol-relative `//host/...`, external `http(s)://...` origins, backslashes, and control chars.
+ */
+export function isRelativeBackendEndpoint(url: string): boolean {
+  return (
+    typeof url === 'string' &&
+    url.startsWith('/') &&
+    !url.startsWith('//') &&
+    !CONTROL_CHAR_RE.test(url) &&
+    !url.includes('\\')
+  );
+}

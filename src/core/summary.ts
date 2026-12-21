@@ -1,3 +1,4 @@
+import { isRelativeBackendEndpoint } from './apiPath.js';
 import { sanitizeCustomVoiceEndpoint } from './settings.js';
 import {
   normalizeRoundDurationSeconds,
@@ -992,13 +993,16 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
       if (this.apiKey) {
         headers.Authorization = `Bearer ${this.apiKey}`;
       }
-      const rawPin = this.getAccessPin?.();
-      if (
-        typeof rawPin === 'string' &&
-        !CONTROL_CHAR_RE.test(rawPin) &&
-        rawPin.trim() !== ''
-      ) {
-        headers['X-Boxing-Mate-Pin'] = rawPin.trim();
+      const allowPinAuth = isRelativeBackendEndpoint(targetEndpoint);
+      if (allowPinAuth) {
+        const rawPin = this.getAccessPin?.();
+        if (
+          typeof rawPin === 'string' &&
+          !CONTROL_CHAR_RE.test(rawPin) &&
+          rawPin.trim() !== ''
+        ) {
+          headers['X-Boxing-Mate-Pin'] = rawPin.trim();
+        }
       }
 
       const response = await Promise.race([
@@ -1015,7 +1019,7 @@ export class HttpLlmSummaryAdapter implements SummaryAdapter {
       ]);
 
       if (!response.ok) {
-        if (response.status === 401) {
+        if (allowPinAuth && response.status === 401) {
           this.onUnauthorized?.();
         }
         return this.fallbackAdapter.generateSummary(request);

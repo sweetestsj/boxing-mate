@@ -331,12 +331,16 @@ export class VoiceSampleRecorder {
     try {
       acquiredStream = await this.getUserMediaFn({ audio: true });
     } catch (err) {
-      this.starting = false;
+      if (myEpoch === this.sessionEpoch) {
+        this.starting = false;
+      }
       return { ok: false, errorMessage: mapMicErrorMessage(err) };
     }
 
     if (this.disposed || myEpoch !== this.sessionEpoch) {
-      this.starting = false;
+      if (myEpoch === this.sessionEpoch) {
+        this.starting = false;
+      }
       stopStreamTracks(acquiredStream);
       return { ok: false, errorMessage: 'Recording cancelled.' };
     }
@@ -391,10 +395,12 @@ export class VoiceSampleRecorder {
 
       return { ok: true };
     } catch {
-      this.starting = false;
-      this.recorder = null;
-      this.chunks = [];
-      this.clearTimers();
+      if (myEpoch === this.sessionEpoch) {
+        this.starting = false;
+        this.recorder = null;
+        this.chunks = [];
+        this.clearTimers();
+      }
       stopStreamTracks(acquiredStream);
       return {
         ok: false,
@@ -423,8 +429,8 @@ export class VoiceSampleRecorder {
       Math.max(1, Math.round((this.nowMs() - this.startedAtMs) / 1000)),
     );
 
-    this.stopPromise = new Promise<VoiceRecordingResult | null>((resolve) => {
-      let settled = false;
+    let settled = false;
+    const pendingPromise = new Promise<VoiceRecordingResult | null>((resolve) => {
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 
       const finish = (emitBlob: boolean) => {
@@ -490,7 +496,10 @@ export class VoiceSampleRecorder {
       }
     });
 
-    return this.stopPromise;
+    if (!settled) {
+      this.stopPromise = pendingPromise;
+    }
+    return pendingPromise;
   }
 
   cancel(): void {

@@ -887,4 +887,26 @@ describe('HttpLlmSummaryAdapter', () => {
     expect(seenHeaders[1]?.['X-Boxing-Mate-Pin']).toBeUndefined();
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
   });
+
+  it('never leaks X-Boxing-Mate-Pin or triggers onUnauthorized for external third-party summary URLs', async () => {
+    const seenHeaders: Array<Record<string, string> | undefined> = [];
+    const onUnauthorized = vi.fn();
+    const adapter = new HttpLlmSummaryAdapter({
+      endpoint: 'https://thirdparty.example.com/summary',
+      getAccessPin: () => 'SECRET-MAC-PIN-4829',
+      onUnauthorized,
+      fetch: async (_url, init) => {
+        seenHeaders.push(init?.headers);
+        return { ok: false, status: 401, json: async () => ({}) };
+      },
+    });
+
+    const summary = await adapter.generateSummary({
+      telemetry: makeTelemetry(),
+      persona: 'default_male',
+    });
+    expect(summary.source).toBe('deterministic');
+    expect(seenHeaders[0]?.['X-Boxing-Mate-Pin']).toBeUndefined();
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
 });

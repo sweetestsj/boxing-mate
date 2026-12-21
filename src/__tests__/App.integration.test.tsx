@@ -1,6 +1,9 @@
+import { StrictMode } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { VoiceAdminPage } from '../components/VoiceAdminPage';
+import { VoiceStudioModal } from '../components/VoiceStudioModal';
 import { PIN_STORAGE_KEY, SETTINGS_STORAGE_KEY } from '../core/settings';
 import type { SummaryAdapter, VoiceAdapter } from '../core/types';
 import { PoseTracker } from '../runtime/poseTracker';
@@ -1129,5 +1132,206 @@ describe('Boxing Mate Vertical Slice Integration', () => {
 
     // Reset URL for subsequent tests
     window.history.pushState({}, '', '/');
+  });
+
+  it('works cleanly inside React StrictMode, cancels pending getUserMedia on file upload, and prevents synchronous double-clicks on Save / Confirm Remove / Pre-Warm', async () => {
+    vi.useRealTimers();
+
+    // 1. StrictMode mount -> cleanup -> remount + Record Sample works (no "Recorder has been closed.")
+    let resolveMic!: (stream: MediaStream) => void;
+    const lateTrackStop = vi.fn();
+    let recStartCount = 0;
+
+    const strictRecorderFactory = (callbacks: {
+      onTick: (elapsedSeconds: number) => void;
+      onAutoStop: (result: {
+        blob: Blob;
+        mimeType: string;
+        durationSeconds: number;
+        previewUrl: string | null;
+      } | null) => void;
+    }) =>
+      new VoiceSampleRecorder({
+        getUserMedia: () =>
+          new Promise<MediaStream>((resolve) => {
+            resolveMic = resolve;
+          }),
+        createRecorder: () => ({
+          state: 'inactive',
+          ondataavailable: null,
+          onstop: null,
+          onerror: null,
+          start() {
+            recStartCount += 1;
+          },
+          stop() {},
+        }),
+        urlApi: {
+          createObjectURL: () => 'blob:upload-preview',
+          revokeObjectURL: () => {},
+        },
+        onTick: callbacks.onTick,
+        onAutoStop: callbacks.onAutoStop,
+      });
+
+    let postVoiceCalls = 0;
+    let resolvePostVoice!: () => void;
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === '/boxingmate/api/voices') {
+        postVoiceCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolvePostVoice = resolve;
+        });
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            voice: {
+              id: 'vp_0123456789abcdef',
+              name: 'Double Click Test',
+              mimeType: 'audio/wav',
+              sizeBytes: 1500,
+              durationSeconds: null,
+              createdAt: '2026-12-20T00:00:00.000Z',
+              prewarmedCount: 0,
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onSaved = vi.fn();
+    const { unmount } = render(
+      <StrictMode>
+        <VoiceStudioModal
+          voiceCloningConfigured={false}
+          accessPin="4829"
+          recorderFactory={strictRecorderFactory}
+          onUnauthorized={vi.fn()}
+          onClose={vi.fn()}
+          onSaved={onSaved}
+        />
+      </StrictMode>,
+    );
+
+    // Click Record Sample inside StrictMode -> mic prompt opens (no error alert!)
+    fireEvent.click(screen.getByRole('button', { name: 'Record Sample' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // 2. Upload file while getUserMedia is pending -> cancels mic request, stops late tracks, never starts recording
+    const fileInput = screen.getByLabelText('Or Upload Audio File') as HTMLInputElement;
+    const wavFile = new File([new Uint8Array(1500)], 'sample.wav', {
+      type: 'audio/wav',
+    });
+    fireEvent.change(fileInput, { target: { files: [wavFile] } });
+
+    resolveMic({ getTracks: () => [{ stop: lateTrackStop }] } as unknown as MediaStream);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(lateTrackStop).toHaveBeenCalledTimes(1);
+    expect(recStartCount).toBe(0);
+    expect(screen.getByText(/Uploaded sample\.wav/)).toBeInTheDocument();
+
+    // 3. Synchronous double-click on Save Voice Profile fires only ONE POST /api/voices
+    fireEvent.change(screen.getByPlaceholderText('e.g., Coach Marcus'), {
+      target: { value: 'Double Click Test' },
+    });
+    fireEvent.click(screen.getByRole('checkbox'));
+
+    const saveBtn = screen.getByRole('button', { name: 'Save Voice Profile' });
+    await act(async () => {
+      saveBtn.click();
+      saveBtn.click();
+      await Promise.resolve();
+    });
+    expect(postVoiceCalls).toBe(1);
+    resolvePostVoice?.();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    unmount();
+
+    // 4. Synchronous double-clicks on Confirm Remove and Pre-Warm in VoiceAdminPage fire only ONCE
+    let delCalls = 0;
+    let prewarmCalls = 0;
+    let releaseAdminAction!: () => void;
+    const onDeleteVoice = vi.fn(async () => {
+      delCalls += 1;
+      await new Promise<void>((resolve) => {
+        releaseAdminAction = resolve;
+      });
+    });
+    const onPrewarmVoice = vi.fn(async () => {
+      prewarmCalls += 1;
+      await new Promise<void>((resolve) => {
+        releaseAdminAction = resolve;
+      });
+    });
+
+    render(
+      <VoiceAdminPage
+        voices={[
+          {
+            id: 'vp_0123456789abcdef',
+            name: 'Coach Marcus',
+            createdAt: '2026-12-20T00:00:00.000Z',
+            sampleMimeType: 'audio/wav',
+            sampleSizeBytes: 2048,
+            prewarmedCount: 0,
+          },
+        ]}
+        voicesLoading={false}
+        voicesError={null}
+        activeProfileId={null}
+        voiceCloningConfigured={true}
+        serverOnline={true}
+        pinRequired={false}
+        pinUnlocked={true}
+        pinBusy={false}
+        pinError={null}
+        prewarmingId={null}
+        deletingId={null}
+        statusMessage={null}
+        onBack={vi.fn()}
+        onUnlockPin={vi.fn(async () => true)}
+        onLockPin={vi.fn()}
+        onRefreshVoices={vi.fn()}
+        onUseVoice={vi.fn()}
+        onTestVoice={vi.fn()}
+        onPrewarmVoice={onPrewarmVoice}
+        onDeleteVoice={onDeleteVoice}
+        onOpenStudio={vi.fn()}
+      />,
+    );
+
+    const prewarmBtn = screen.getByRole('button', { name: 'Pre-Warm' });
+    await act(async () => {
+      prewarmBtn.click();
+      prewarmBtn.click();
+      await Promise.resolve();
+    });
+    expect(prewarmCalls).toBe(1);
+    releaseAdminAction?.();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    const confirmRemoveBtn = screen.getByRole('button', { name: 'Confirm Remove' });
+    await act(async () => {
+      confirmRemoveBtn.click();
+      confirmRemoveBtn.click();
+      await Promise.resolve();
+    });
+    expect(delCalls).toBe(1);
+    releaseAdminAction?.();
+    await act(async () => {
+      await Promise.resolve();
+    });
   });
 });
