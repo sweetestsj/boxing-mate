@@ -1,5 +1,9 @@
 import type { HttpRequestInitLike, VoicePersonaId } from '../src/core/types.js';
-import { VOICE_PERSONAS, type VoicePersonaDefinition } from '../src/core/voice.js';
+import {
+  VOICE_PERSONAS,
+  getPrimaryPersonaCuePhrases,
+  type VoicePersonaDefinition,
+} from '../src/core/voice.js';
 import {
   DEFAULT_ELEVENLABS_PERSONA_VOICES,
   DEFAULT_OPENAI_TTS_VOICES,
@@ -10,6 +14,11 @@ import {
   type ActiveTtsProvider,
   type ServerConfig,
 } from './config.js';
+import {
+  VoiceProfileNotFoundError,
+  hashCueText,
+  type VoiceProfileStore,
+} from './voiceProfiles.js';
 
 export const MAX_TTS_AUDIO_BYTES = 5 * 1024 * 1024;
 export const MAX_TTS_CACHE_TEXT_LENGTH = 160;
@@ -21,6 +30,15 @@ export type TtsCacheStatus = 'HIT' | 'MISS' | 'BYPASS';
 export interface TtsSynthesizeInput {
   text: string;
   persona: VoicePersonaId;
+  voiceProfileId?: string;
+}
+
+export interface PrewarmVoiceResult {
+  ok: true;
+  profileId: string;
+  synthesized: number;
+  cached: number;
+  total: number;
 }
 
 export interface TtsSynthesisResult {
@@ -110,6 +128,18 @@ export class TtsAudioCache {
     }
     this.map.set(key, entry);
     this.totalBytes += sizeBytes;
+  }
+
+  deleteByPrefix(prefix: string): number {
+    let removed = 0;
+    for (const [key, entry] of this.map) {
+      if (key.startsWith(prefix)) {
+        this.map.delete(key);
+        this.totalBytes -= entry.audio.byteLength;
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   clear(): void {
@@ -350,12 +380,227 @@ function getPersonaDefinition(persona: VoicePersonaId): VoicePersonaDefinition {
     : VOICE_PERSONAS.default_male;
 }
 
+async function synthesizeClonedSpeech(
+  input: TtsSynthesizeInput & { voiceProfileId: string },
+  config: ServerConfig,
+  fetchImpl?: TtsFetchLike,
+  cache?: TtsAudioCache,
+  voiceProfiles?: VoiceProfileStore,
+): Promise<TtsSynthesisResult> {
+  if (!voiceProfiles) {
+    throw new TtsUnconfiguredError('Voice profile storage is not configured.');
+  }
+
+  const profileWithSample = await voiceProfiles.getProfileWithSample(
+    input.voiceProfileId,
+  );
+  if (!profileWithSample) {
+    throw new VoiceProfileNotFoundError();
+  }
+
+  const isLongSummary = input.text.length > MAX_TTS_CACHE_TEXT_LENGTH;
+  const textHash = hashCueText(input.text);
+  const cacheKey = `clone:${profileWithSample.profile.id}:${textHash}`;
+
+  if (!isLongSummary) {
+    const memoryHit = cache?.get(cacheKey);
+    if (memoryHit) {
+      return {
+        audio: memoryHit.audio,
+        contentType: memoryHit.contentType,
+        provider: memoryHit.provider,
+        cacheStatus: 'HIT',
+      };
+    }
+
+    const diskHit = await voiceProfiles.readCachedClip(
+      profileWithSample.profile.id,
+      input.text,
+    );
+    if (diskHit) {
+      cache?.set(cacheKey, diskHit);
+      return {
+        audio: diskHit.audio,
+        contentType: diskHit.contentType,
+        provider: diskHit.provider,
+        cacheStatus: 'HIT',
+      };
+    }
+  }
+
+  const cloneUrl = sanitizeLocalTtsUrl(config.localVoiceCloneUrl);
+  if (cloneUrl === '') {
+    throw new TtsUnconfiguredError('Local voice cloning server not configured');
+  }
+
+  const fetchFn: TtsFetchLike | undefined =
+    fetchImpl ??
+    (typeof globalThis.fetch === 'function'
+      ? (globalThis.fetch.bind(globalThis) as unknown as TtsFetchLike)
+      : undefined);
+  if (!fetchFn) {
+    throw new TtsUpstreamError('Fetch implementation is unavailable.');
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'audio/mpeg, audio/wav, audio/*, application/octet-stream',
+  };
+  if (isUsableApiKey(config.localVoiceCloneApiKey)) {
+    headers.Authorization = `Bearer ${config.localVoiceCloneApiKey.trim()}`;
+  }
+
+  const body = JSON.stringify({
+    text: input.text,
+    persona: input.persona,
+    voiceProfileId: profileWithSample.profile.id,
+    sampleBase64: profileWithSample.sampleBase64,
+    sampleMimeType: profileWithSample.sampleMimeType,
+    sampleFileName: profileWithSample.sampleFileName,
+  });
+
+  const result = await runWithAbortTimeout(
+    config.voiceCloneTimeoutMs,
+    async (signal) => {
+      let response: TtsHttpResponseLike;
+      try {
+        response = await fetchFn(cloneUrl, {
+          method: 'POST',
+          headers,
+          body,
+          signal,
+        });
+      } catch (err) {
+        if (err instanceof TtsTimeoutError) {
+          throw err;
+        }
+        throw new TtsUpstreamError('Voice cloning upstream network failure.');
+      }
+
+      if (!response.ok) {
+        throw new TtsUpstreamError(
+          `Voice cloning upstream returned HTTP ${response.status}.`,
+        );
+      }
+
+      const contentType = validateAudioContentType(
+        readHeader(response.headers, 'content-type'),
+      );
+      if (!contentType) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Ignore stream cancel errors
+        }
+        throw new TtsUpstreamError(
+          'Voice cloning upstream returned non-audio content.',
+        );
+      }
+
+      const audio = await readBoundedAudio(response);
+      return {
+        audio,
+        contentType,
+        provider: 'local' as const,
+      };
+    },
+  );
+
+  if (!isLongSummary) {
+    const persisted = await voiceProfiles.writeCachedClip(
+      profileWithSample.profile.id,
+      input.text,
+      result.audio,
+      result.contentType,
+    );
+    if (persisted) {
+      cache?.set(cacheKey, result);
+    }
+    return {
+      ...result,
+      cacheStatus: 'MISS',
+    };
+  }
+
+  return {
+    ...result,
+    cacheStatus: 'BYPASS',
+  };
+}
+
+export async function prewarmVoiceProfile(
+  profileId: string,
+  config: ServerConfig,
+  voiceProfiles: VoiceProfileStore,
+  fetchImpl?: TtsFetchLike,
+  cache?: TtsAudioCache,
+): Promise<PrewarmVoiceResult> {
+  const existing = await voiceProfiles.getProfileWithSample(profileId);
+  if (!existing) {
+    throw new VoiceProfileNotFoundError();
+  }
+
+  if (sanitizeLocalTtsUrl(config.localVoiceCloneUrl) === '') {
+    throw new TtsUnconfiguredError('Local voice cloning server not configured');
+  }
+
+  const phrases = getPrimaryPersonaCuePhrases('custom').filter(
+    (phrase) => phrase.length > 0 && phrase.length <= MAX_TTS_CACHE_TEXT_LENGTH,
+  );
+
+  let synthesized = 0;
+  let cached = 0;
+
+  for (const text of phrases) {
+    const res = await synthesizeClonedSpeech(
+      { text, persona: 'custom', voiceProfileId: profileId },
+      config,
+      fetchImpl,
+      cache,
+      voiceProfiles,
+    );
+    if (res.cacheStatus === 'HIT') {
+      cached += 1;
+    } else {
+      synthesized += 1;
+    }
+  }
+
+  const total = phrases.length;
+  const updated = await voiceProfiles.updatePrewarmedCount(
+    profileId,
+    synthesized + cached,
+  );
+  if (!updated) {
+    throw new VoiceProfileNotFoundError();
+  }
+
+  return {
+    ok: true,
+    profileId,
+    synthesized,
+    cached,
+    total,
+  };
+}
+
 export async function synthesizeServerSpeech(
   input: TtsSynthesizeInput,
   config: ServerConfig,
   fetchImpl?: TtsFetchLike,
   cache?: TtsAudioCache,
+  voiceProfiles?: VoiceProfileStore,
 ): Promise<TtsSynthesisResult> {
+  if (input.voiceProfileId !== undefined) {
+    return synthesizeClonedSpeech(
+      { ...input, voiceProfileId: input.voiceProfileId },
+      config,
+      fetchImpl,
+      cache,
+      voiceProfiles,
+    );
+  }
+
   const status = resolveTtsStatus(config);
   if (!status.configured || status.provider === 'none') {
     throw new TtsUnconfiguredError();

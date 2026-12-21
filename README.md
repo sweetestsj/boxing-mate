@@ -27,6 +27,21 @@ Then open `https://<mac-mini>.ts.net/boxingmate/` on your phone (or `http://127.
   docker compose --profile kokoro up -d
   ```
   Then set `LOCAL_TTS_URL=http://kokoro-tts:8880/v1/audio/speech` in `.env` (or `http://127.0.0.1:8880/v1/audio/speech` when running natively without Docker). Short live cues (`<= 160` chars) are also LRU-cached on the server to minimize latency and stretch ElevenLabs Free tier limits.
+- **Optional Funnel PIN Gate (`BOXING_MATE_PIN`)**: Set `BOXING_MATE_PIN` in `.env` (minimum 4 chars, no control chars) to protect `POST /api/summary`, `POST /api/tts`, and `/api/voices*` behind constant-time `X-Boxing-Mate-Pin` verification (`POST /api/auth/verify` validates client entry, `429` after 10 failed attempts per 5-minute window). Leave blank to keep the API open for backwards compatibility.
+- **Persistent Voice Profiles & Local Zero-Shot Voice Cloning (Mac mini Apple Silicon)**:
+  - Docker Compose mounts `./data:/app/data` (`BOXING_MATE_DATA_DIR=/app/data`) and creates `/app/data` owned by `node:node` so uploaded voice profiles and persistent disk-cached cues (`<= 160` chars) survive container rebuilds and restarts.
+  - Run the included local zero-shot cloning server on your Mac mini (choose `chatterbox-tts` + `torchaudio`, `mlx-audio`, or `f5-tts`):
+    ```bash
+    # Install one backend (example: Chatterbox on Apple Silicon MPS)
+    pip install chatterbox-tts torchaudio
+    # Start the local HTTP server on 127.0.0.1:8890
+    python3 scripts/mac-voice-clone-server.py --host 127.0.0.1 --port 8890 --backend auto
+    ```
+  - Point `.env` at it:
+    - Docker Compose: `LOCAL_VOICE_CLONE_URL=http://host.docker.internal:8890/synthesize`
+    - Native Node run: `LOCAL_VOICE_CLONE_URL=http://127.0.0.1:8890/synthesize`
+    - Optional bearer auth: set the same `LOCAL_VOICE_CLONE_API_KEY` on both the Python server and `.env`.
+  - Pre-warm core live coaching cues via `POST /api/voices/:id/prewarm` so mid-round cues return instantaneously from the persistent disk cache (`X-TTS-Cache: HIT`).
 
 ### Docker Compose Dev Mode (Option B Live Reload on Port `5852`)
 

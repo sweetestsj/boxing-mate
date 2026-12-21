@@ -17,6 +17,7 @@ ENV NODE_ENV=production \
 COPY --from=builder --chown=node:node /app/package.json ./
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --from=builder --chown=node:node /app/dist-server ./dist-server
+RUN mkdir -p /app/data && chown -R node:node /app/data
 
 USER node
 EXPOSE 5852

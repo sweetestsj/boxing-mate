@@ -14,6 +14,10 @@ export const DEFAULT_ELEVENLABS_MODEL_ID = 'eleven_flash_v2_5';
 export const DEFAULT_OPENAI_TTS_MODEL = 'gpt-4o-mini-tts';
 export const DEFAULT_LOCAL_TTS_MODEL = 'kokoro';
 export const DEFAULT_TTS_TIMEOUT_MS = 8000;
+export const DEFAULT_VOICE_CLONE_TIMEOUT_MS = 20_000;
+export const MAX_VOICE_CLONE_TIMEOUT_MS = 120_000;
+export const MIN_ACCESS_PIN_LENGTH = 4;
+export const MAX_ACCESS_PIN_LENGTH = 256;
 
 export const DEFAULT_ELEVENLABS_PERSONA_VOICES: Readonly<
   Record<VoicePersonaId, string>
@@ -73,6 +77,11 @@ export interface ServerConfig {
   localTtsModel: string;
   localTtsVoice: string;
   ttsTimeoutMs: number;
+  accessPin: string | null;
+  dataDir: string;
+  localVoiceCloneUrl: string | null;
+  localVoiceCloneApiKey: string | null;
+  voiceCloneTimeoutMs: number;
 }
 
 export interface LlmStatus {
@@ -83,6 +92,11 @@ export interface LlmStatus {
 export interface TtsStatus {
   configured: boolean;
   provider: ActiveTtsProvider;
+}
+
+export interface VoiceCloningStatus {
+  configured: boolean;
+  provider: 'local' | 'none';
 }
 
 export interface LoadServerConfigOptions {
@@ -215,6 +229,35 @@ export function isUsableApiKey(key: unknown): key is string {
   }
   const trimmed = key.trim();
   return trimmed !== '' && !CONTROL_CHAR_RE.test(trimmed);
+}
+
+/**
+ * Validates optional `BOXING_MATE_PIN`: rejects control chars, trims whitespace,
+ * and requires at least 4 characters (up to 256). Returns `null` to leave API open.
+ */
+export function sanitizeAccessPin(raw: unknown): string | null {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (
+    trimmed.length < MIN_ACCESS_PIN_LENGTH ||
+    trimmed.length > MAX_ACCESS_PIN_LENGTH
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function sanitizeDataDir(raw: unknown, cwd: string): string {
+  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) {
+    return path.resolve(cwd, 'data');
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return path.resolve(cwd, 'data');
+  }
+  return path.resolve(cwd, trimmed);
 }
 
 /**
@@ -450,6 +493,17 @@ export function resolveTtsStatus(config: ServerConfig): TtsStatus {
   return { configured: false, provider: 'none' };
 }
 
+export function resolveVoiceCloningStatus(
+  config: ServerConfig,
+): VoiceCloningStatus {
+  const hasLocalClone =
+    typeof config.localVoiceCloneUrl === 'string' &&
+    sanitizeLocalTtsUrl(config.localVoiceCloneUrl) !== '';
+  return hasLocalClone
+    ? { configured: true, provider: 'local' }
+    : { configured: false, provider: 'none' };
+}
+
 export function createDefaultServerConfig(
   cwd: string = process.cwd(),
 ): ServerConfig {
@@ -476,6 +530,11 @@ export function createDefaultServerConfig(
     localTtsModel: DEFAULT_LOCAL_TTS_MODEL,
     localTtsVoice: '',
     ttsTimeoutMs: DEFAULT_TTS_TIMEOUT_MS,
+    accessPin: null,
+    dataDir: path.resolve(cwd, 'data'),
+    localVoiceCloneUrl: null,
+    localVoiceCloneApiKey: null,
+    voiceCloneTimeoutMs: DEFAULT_VOICE_CLONE_TIMEOUT_MS,
   };
 }
 
@@ -580,6 +639,24 @@ export function loadServerConfig(
     ttsTimeoutMs: parsePositiveInt(
       effectiveEnv.TTS_TIMEOUT_MS,
       DEFAULT_TTS_TIMEOUT_MS,
+    ),
+    accessPin: sanitizeAccessPin(effectiveEnv.BOXING_MATE_PIN),
+    dataDir: sanitizeDataDir(effectiveEnv.BOXING_MATE_DATA_DIR, cwd),
+    localVoiceCloneUrl: (() => {
+      const sanitized = sanitizeLocalTtsUrl(effectiveEnv.LOCAL_VOICE_CLONE_URL);
+      return sanitized === '' ? null : sanitized;
+    })(),
+    localVoiceCloneApiKey: isUsableApiKey(
+      effectiveEnv.LOCAL_VOICE_CLONE_API_KEY,
+    )
+      ? effectiveEnv.LOCAL_VOICE_CLONE_API_KEY.trim()
+      : null,
+    voiceCloneTimeoutMs: Math.min(
+      parsePositiveInt(
+        effectiveEnv.VOICE_CLONE_TIMEOUT_MS,
+        DEFAULT_VOICE_CLONE_TIMEOUT_MS,
+      ),
+      MAX_VOICE_CLONE_TIMEOUT_MS,
     ),
   };
 }

@@ -26,10 +26,20 @@ import {
   type VoicePersonaId,
 } from '../src/core/types.js';
 import {
+  PinRateLimiter,
+  getClientIp,
+  readPinHeader,
+  verifyPinConstantTime,
+} from './auth.js';
+import {
   createDefaultServerConfig,
+  isUsableApiKey,
   normalizeServerBasePath,
   resolveLlmStatus,
   resolveTtsStatus,
+  resolveVoiceCloningStatus,
+  sanitizeAccessPin,
+  sanitizeLocalTtsUrl,
   type ServerConfig,
 } from './config.js';
 import {
@@ -41,14 +51,25 @@ import {
   TtsTimeoutError,
   TtsUnconfiguredError,
   TtsUpstreamError,
+  prewarmVoiceProfile,
   synthesizeServerSpeech,
   type TtsFetchLike,
   type TtsSynthesisResult,
   type TtsSynthesizeInput,
 } from './tts.js';
+import {
+  VoiceProfileLimitError,
+  VoiceProfileNotFoundError,
+  VoiceProfileStore,
+  VoiceProfileStoreError,
+  isValidVoiceProfileId,
+  validateCreateVoiceProfilePayload,
+} from './voiceProfiles.js';
 
 export const MAX_SUMMARY_BODY_BYTES = 64 * 1024;
 export const MAX_TTS_BODY_BYTES = 16 * 1024;
+export const MAX_AUTH_BODY_BYTES = 4 * 1024;
+export const MAX_VOICE_UPLOAD_BODY_BYTES = 14 * 1024 * 1024 + 64 * 1024;
 export const MAX_TTS_TEXT_LENGTH = 1200;
 
 export interface BoxingMateServerOptions {
@@ -56,6 +77,8 @@ export interface BoxingMateServerOptions {
   fetch?: FetchLike;
   ttsFetch?: TtsFetchLike;
   ttsCache?: TtsAudioCache;
+  pinRateLimiter?: PinRateLimiter;
+  voiceProfiles?: VoiceProfileStore;
   generateSummary?: ServerSummaryGenerator;
   synthesizeSpeech?: (input: TtsSynthesizeInput) => Promise<TtsSynthesisResult>;
 }
@@ -844,12 +867,26 @@ function validateTtsRequest(
     };
   }
 
+  const rawVoiceProfileId = getOwn(payload, 'voiceProfileId');
+  let voiceProfileId: string | undefined;
+  if (rawVoiceProfileId !== undefined) {
+    if (!isValidVoiceProfileId(rawVoiceProfileId)) {
+      return { ok: false, error: 'Invalid voiceProfileId.' };
+    }
+    voiceProfileId = rawVoiceProfileId;
+  }
+
+  const value: TtsSynthesizeInput = {
+    text: trimmed,
+    persona: persona as VoicePersonaId,
+  };
+  if (voiceProfileId !== undefined) {
+    value.voiceProfileId = voiceProfileId;
+  }
+
   return {
     ok: true,
-    value: {
-      text: trimmed,
-      persona: persona as VoicePersonaId,
-    },
+    value,
   };
 }
 
@@ -857,7 +894,12 @@ function sendJson(
   res: ServerResponse,
   statusCode: number,
   body: unknown,
-  options?: { headOnly?: boolean; allow?: string; closeConnection?: boolean },
+  options?: {
+    headOnly?: boolean;
+    allow?: string;
+    closeConnection?: boolean;
+    retryAfterSeconds?: number;
+  },
 ): void {
   if (res.writableEnded) {
     return;
@@ -871,6 +913,9 @@ function sendJson(
   };
   if (options?.allow) {
     headers.Allow = options.allow;
+  }
+  if (options?.retryAfterSeconds !== undefined) {
+    headers['Retry-After'] = String(options.retryAfterSeconds);
   }
   if (options?.closeConnection) {
     headers.Connection = 'close';
@@ -1215,10 +1260,38 @@ export function createBoxingMateServer(
         ? normalizeServerBasePath(rawBasePath)
         : defaults.basePath;
 
+  const accessPin =
+    options?.config?.accessPin !== undefined
+      ? sanitizeAccessPin(options.config.accessPin)
+      : defaults.accessPin;
+  const localVoiceCloneUrl =
+    options?.config?.localVoiceCloneUrl !== undefined
+      ? (() => {
+          const sanitized = sanitizeLocalTtsUrl(
+            options.config.localVoiceCloneUrl,
+          );
+          return sanitized === '' ? null : sanitized;
+        })()
+      : defaults.localVoiceCloneUrl;
+  const localVoiceCloneApiKey =
+    options?.config?.localVoiceCloneApiKey !== undefined
+      ? isUsableApiKey(options.config.localVoiceCloneApiKey)
+        ? options.config.localVoiceCloneApiKey.trim()
+        : null
+      : defaults.localVoiceCloneApiKey;
+  const dataDir =
+    options?.config?.dataDir !== undefined
+      ? path.resolve(options.config.dataDir)
+      : defaults.dataDir;
+
   const config: ServerConfig = {
     ...defaults,
     ...options?.config,
     basePath,
+    accessPin,
+    dataDir,
+    localVoiceCloneUrl,
+    localVoiceCloneApiKey,
   };
 
   const generateSummary: ServerSummaryGenerator =
@@ -1226,11 +1299,49 @@ export function createBoxingMateServer(
     createServerSummaryGenerator(config, { fetch: options?.fetch });
 
   const ttsCache = options?.ttsCache ?? new TtsAudioCache();
+  const pinRateLimiter = options?.pinRateLimiter ?? new PinRateLimiter();
+  const voiceProfiles =
+    options?.voiceProfiles ?? new VoiceProfileStore({ dataDir: config.dataDir });
 
   const synthesizeSpeech =
     options?.synthesizeSpeech ??
     ((input: TtsSynthesizeInput) =>
-      synthesizeServerSpeech(input, config, options?.ttsFetch, ttsCache));
+      synthesizeServerSpeech(
+        input,
+        config,
+        options?.ttsFetch,
+        ttsCache,
+        voiceProfiles,
+      ));
+
+  const requirePinAuth = (req: IncomingMessage, res: ServerResponse): boolean => {
+    if (config.accessPin === null) {
+      return true;
+    }
+    const clientIp = getClientIp(req);
+    const limitStatus = pinRateLimiter.check(clientIp);
+    if (!limitStatus.allowed) {
+      sendJson(
+        res,
+        429,
+        { error: 'Too many failed PIN attempts. Please try again later.' },
+        { retryAfterSeconds: limitStatus.retryAfterSeconds },
+      );
+      return false;
+    }
+    const pinHeader = readPinHeader(req);
+    if (
+      !pinHeader.present ||
+      pinHeader.duplicate ||
+      !verifyPinConstantTime(config.accessPin, pinHeader.value)
+    ) {
+      pinRateLimiter.recordFailure(clientIp);
+      sendJson(res, 401, { error: 'Invalid or missing PIN.' });
+      return false;
+    }
+    pinRateLimiter.recordSuccess(clientIp);
+    return true;
+  };
 
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -1316,9 +1427,90 @@ export function createBoxingMateServer(
             basePath: config.basePath,
             llm: resolveLlmStatus(config),
             tts: resolveTtsStatus(config),
+            pinRequired: config.accessPin !== null,
+            voiceCloning: resolveVoiceCloningStatus(config),
           },
           { headOnly: method === 'HEAD' },
         );
+        return;
+      }
+
+      if (pathname === '/api/auth/verify') {
+        if (method !== 'POST') {
+          sendJson(
+            res,
+            405,
+            { error: 'Method Not Allowed' },
+            { allow: 'POST' },
+          );
+          return;
+        }
+        if (config.accessPin === null) {
+          sendJson(res, 200, { ok: true, pinRequired: false });
+          return;
+        }
+        const clientIp = getClientIp(req);
+        const limitStatus = pinRateLimiter.check(clientIp);
+        if (!limitStatus.allowed) {
+          sendJson(
+            res,
+            429,
+            { error: 'Too many failed PIN attempts. Please try again later.' },
+            { retryAfterSeconds: limitStatus.retryAfterSeconds },
+          );
+          return;
+        }
+
+        const headerPin = readPinHeader(req);
+        if (headerPin.duplicate) {
+          pinRateLimiter.recordFailure(clientIp);
+          sendJson(res, 401, { error: 'Invalid or missing PIN.' });
+          return;
+        }
+        let suppliedPin: unknown = undefined;
+        if (headerPin.present) {
+          suppliedPin = headerPin.value;
+        } else {
+          let rawBody: string;
+          try {
+            rawBody = await readRequestBody(req, MAX_AUTH_BODY_BYTES);
+          } catch (err) {
+            if (err instanceof PayloadTooLargeError) {
+              sendJson(
+                res,
+                413,
+                { error: err.message },
+                { closeConnection: true },
+              );
+              return;
+            }
+            sendJson(res, 400, { error: 'Unable to read request body.' });
+            return;
+          }
+          if (rawBody.trim() !== '') {
+            let parsedBody: unknown;
+            try {
+              parsedBody = JSON.parse(rawBody);
+            } catch {
+              sendJson(res, 400, { error: 'Invalid JSON request body.' });
+              return;
+            }
+            if (!isPlainRecord(parsedBody)) {
+              sendJson(res, 400, { error: 'Request body must be a JSON object.' });
+              return;
+            }
+            suppliedPin = getOwn(parsedBody, 'pin');
+          }
+        }
+
+        if (!verifyPinConstantTime(config.accessPin, suppliedPin)) {
+          pinRateLimiter.recordFailure(clientIp);
+          sendJson(res, 401, { error: 'Invalid or missing PIN.' });
+          return;
+        }
+
+        pinRateLimiter.recordSuccess(clientIp);
+        sendJson(res, 200, { ok: true, pinRequired: true });
         return;
       }
 
@@ -1330,6 +1522,9 @@ export function createBoxingMateServer(
             { error: 'Method Not Allowed' },
             { allow: 'POST' },
           );
+          return;
+        }
+        if (!requirePinAuth(req, res)) {
           return;
         }
 
@@ -1381,6 +1576,9 @@ export function createBoxingMateServer(
           );
           return;
         }
+        if (!requirePinAuth(req, res)) {
+          return;
+        }
 
         let rawBody: string;
         try {
@@ -1428,8 +1626,16 @@ export function createBoxingMateServer(
           });
           res.end(result.audio);
         } catch (err) {
+          if (err instanceof VoiceProfileNotFoundError) {
+            sendJson(res, 404, { error: 'Voice profile not found.' });
+            return;
+          }
+          if (err instanceof VoiceProfileStoreError) {
+            sendJson(res, 500, { error: 'Internal Server Error' });
+            return;
+          }
           if (err instanceof TtsUnconfiguredError) {
-            sendJson(res, 503, { error: 'TTS provider is not configured.' });
+            sendJson(res, 503, { error: err.message });
             return;
           }
           if (err instanceof TtsTimeoutError) {
@@ -1442,6 +1648,163 @@ export function createBoxingMateServer(
           }
           sendJson(res, 502, { error: 'TTS upstream synthesis failed.' });
         }
+        return;
+      }
+
+      if (pathname === '/api/voices') {
+        if (method !== 'GET' && method !== 'POST') {
+          sendJson(
+            res,
+            405,
+            { error: 'Method Not Allowed' },
+            { allow: 'GET, POST' },
+          );
+          return;
+        }
+        if (!requirePinAuth(req, res)) {
+          return;
+        }
+
+        if (method === 'GET') {
+          const voices = await voiceProfiles.listProfiles();
+          sendJson(res, 200, { voices });
+          return;
+        }
+
+        let rawBody: string;
+        try {
+          rawBody = await readRequestBody(req, MAX_VOICE_UPLOAD_BODY_BYTES);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            sendJson(
+              res,
+              413,
+              { error: err.message },
+              { closeConnection: true },
+            );
+            return;
+          }
+          sendJson(res, 400, { error: 'Unable to read request body.' });
+          return;
+        }
+
+        let parsedBody: unknown;
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.' });
+          return;
+        }
+
+        const validation = validateCreateVoiceProfilePayload(parsedBody);
+        if (!validation.ok) {
+          sendJson(res, validation.status, { error: validation.error });
+          return;
+        }
+
+        try {
+          const created = await voiceProfiles.createProfile(validation.value);
+          sendJson(res, 201, { voice: created });
+        } catch (err) {
+          if (err instanceof VoiceProfileLimitError) {
+            sendJson(res, 409, { error: err.message });
+            return;
+          }
+          throw err;
+        }
+        return;
+      }
+
+      if (pathname.startsWith('/api/voices/')) {
+        const rest = pathname.slice('/api/voices/'.length);
+        const parts = rest.split('/');
+
+        if (parts.length === 1) {
+          if (method !== 'DELETE') {
+            sendJson(
+              res,
+              405,
+              { error: 'Method Not Allowed' },
+              { allow: 'DELETE' },
+            );
+            return;
+          }
+          if (!requirePinAuth(req, res)) {
+            return;
+          }
+          const profileId = parts[0];
+          if (!isValidVoiceProfileId(profileId)) {
+            sendJson(res, 400, { error: 'Invalid voice profile ID.' });
+            return;
+          }
+          const deleted = await voiceProfiles.deleteProfile(profileId);
+          if (!deleted) {
+            sendJson(res, 404, { error: 'Voice profile not found.' });
+            return;
+          }
+          ttsCache.deleteByPrefix(`clone:${profileId}:`);
+          sendJson(res, 200, { ok: true, id: profileId });
+          return;
+        }
+
+        if (parts.length === 2 && parts[1] === 'prewarm') {
+          if (method !== 'POST') {
+            sendJson(
+              res,
+              405,
+              { error: 'Method Not Allowed' },
+              { allow: 'POST' },
+            );
+            return;
+          }
+          if (!requirePinAuth(req, res)) {
+            return;
+          }
+          const profileId = parts[0];
+          if (!isValidVoiceProfileId(profileId)) {
+            sendJson(res, 400, { error: 'Invalid voice profile ID.' });
+            return;
+          }
+          try {
+            const result = await prewarmVoiceProfile(
+              profileId,
+              config,
+              voiceProfiles,
+              options?.ttsFetch,
+              ttsCache,
+            );
+            sendJson(res, 200, result);
+          } catch (err) {
+            if (err instanceof VoiceProfileNotFoundError) {
+              sendJson(res, 404, { error: 'Voice profile not found.' });
+              return;
+            }
+            if (err instanceof VoiceProfileStoreError) {
+              sendJson(res, 500, { error: 'Internal Server Error' });
+              return;
+            }
+            if (err instanceof TtsUnconfiguredError) {
+              sendJson(res, 503, { error: err.message });
+              return;
+            }
+            if (err instanceof TtsTimeoutError) {
+              sendJson(res, 504, { error: 'Voice cloning request timed out.' });
+              return;
+            }
+            if (err instanceof TtsUpstreamError) {
+              sendJson(res, 502, {
+                error: 'Voice cloning upstream synthesis failed.',
+              });
+              return;
+            }
+            sendJson(res, 502, {
+              error: 'Voice cloning upstream synthesis failed.',
+            });
+          }
+          return;
+        }
+
+        sendJson(res, 404, { error: 'Not Found' });
         return;
       }
 

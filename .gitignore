@@ -24,3 +24,6 @@ pnpm-debug.log*
 # Editor / OS
 .DS_Store
 *.tsbuildinfo
+
+# Persistent runtime data (voice profiles & cached TTS audio)
+data/
