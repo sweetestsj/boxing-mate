@@ -507,13 +507,15 @@ async function synthesizeClonedSpeech(
   );
 
   if (!isLongSummary) {
-    await voiceProfiles.writeCachedClip(
+    const persisted = await voiceProfiles.writeCachedClip(
       profileWithSample.profile.id,
       input.text,
       result.audio,
       result.contentType,
     );
-    cache?.set(cacheKey, result);
+    if (persisted) {
+      cache?.set(cacheKey, result);
+    }
     return {
       ...result,
       cacheStatus: 'MISS',

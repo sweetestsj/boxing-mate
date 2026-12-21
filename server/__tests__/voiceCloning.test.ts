@@ -1,7 +1,7 @@
 // @vitest-environment node
 import fs from 'node:fs/promises';
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -13,6 +13,7 @@ import {
   MAX_TRACKED_IPS,
   PIN_WINDOW_MS,
   PinRateLimiter,
+  readPinHeader,
   verifyPinConstantTime,
 } from '../auth.js';
 import {
@@ -1168,5 +1169,283 @@ describe('HTTP PIN gate, voice profiles CRUD, local cloning TTS, disk cache, and
         })
       ).status,
     ).toBe(504);
+  });
+
+  it('rejects duplicate raw X-Boxing-Mate-Pin headers even when accessPin matches Node comma-joined value', async () => {
+    const dataDir = await makeTempDir();
+    const { baseUrl, port } = await startServer({
+      config: {
+        dataDir,
+        accessPin: '1234, 5678',
+        llmProvider: 'none',
+        ttsProvider: 'none',
+      },
+    });
+
+    const sendRawTcp = (rawRequest: string): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+          socket.write(rawRequest);
+        });
+        let data = '';
+        socket.on('data', (chunk) => {
+          data += chunk.toString('utf8');
+        });
+        socket.on('end', () => {
+          const match = /^HTTP\/1\.\d (\d{3})\b/.exec(data);
+          resolve(match ? Number(match[1]) : 0);
+        });
+        socket.on('error', reject);
+      });
+
+    // Duplicate headers whose Node comma-joined string equals accessPin MUST return 401
+    const dupVoicesStatus = await sendRawTcp(
+      [
+        'GET /api/voices HTTP/1.1',
+        'Host: 127.0.0.1',
+        'X-Boxing-Mate-Pin: 1234',
+        'X-Boxing-Mate-Pin: 5678',
+        'Connection: close',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+    expect(dupVoicesStatus).toBe(401);
+
+    const dupVerifyStatus = await sendRawTcp(
+      [
+        'POST /api/auth/verify HTTP/1.1',
+        'Host: 127.0.0.1',
+        'X-Boxing-Mate-Pin: 1234',
+        'X-Boxing-Mate-Pin: 5678',
+        'Content-Length: 0',
+        'Connection: close',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+    expect(dupVerifyStatus).toBe(401);
+
+    // Mixed-case duplicate headers also return 401
+    const dupMixedCaseStatus = await sendRawTcp(
+      [
+        'GET /api/voices HTTP/1.1',
+        'Host: 127.0.0.1',
+        'x-boxing-mate-pin: 1234',
+        'X-BOXING-MATE-PIN: 5678',
+        'Connection: close',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+    expect(dupMixedCaseStatus).toBe(401);
+
+    // Single header with exact value still succeeds
+    const singleVoices = await fetch(`${baseUrl}/api/voices`, {
+      headers: { 'X-Boxing-Mate-Pin': '1234, 5678' },
+    });
+    expect(singleVoices.status).toBe(200);
+
+    const singleVerify = await fetch(`${baseUrl}/api/auth/verify`, {
+      method: 'POST',
+      headers: { 'X-Boxing-Mate-Pin': '1234, 5678' },
+    });
+    expect(singleVerify.status).toBe(200);
+
+    // Fallback when rawHeaders is absent (unit mock compatibility)
+    expect(
+      readPinHeader({ headers: { 'x-boxing-mate-pin': ' 9999 ' } } as unknown as http.IncomingMessage),
+    ).toEqual({ present: true, duplicate: false, value: '9999' });
+    expect(
+      readPinHeader({ headers: { 'x-boxing-mate-pin': ['1', '2'] } } as unknown as http.IncomingMessage),
+    ).toEqual({ present: true, duplicate: true, value: null });
+    expect(
+      readPinHeader({ headers: {} } as unknown as http.IncomingMessage),
+    ).toEqual({ present: false, duplicate: false, value: null });
+  });
+
+  it('prevents in-flight POST /api/tts and prewarm from leaking deleted profile clips back into disk or LRU cache', async () => {
+    const dataDir = await makeTempDir();
+    const cache = new TtsAudioCache();
+
+    // Deferred gate helper for deterministic race control (zero timer flakes)
+    const makeDeferred = <T>() => {
+      let resolve!: (val: T) => void;
+      const promise = new Promise<T>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    // Repro A: POST /api/tts in-flight while DELETE /api/voices/:id executes
+    const ttsEntered = makeDeferred<void>();
+    const ttsRelease = makeDeferred<void>();
+    const ttsRaceFetch: TtsFetchLike = async () => {
+      ttsEntered.resolve();
+      await ttsRelease.promise;
+      const audio = Buffer.from('WAV:race-tts');
+      return {
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+        arrayBuffer: async () =>
+          audio.buffer.slice(audio.byteOffset, audio.byteOffset + audio.byteLength),
+      };
+    };
+
+    const ttsServer = await startServer({
+      config: {
+        dataDir,
+        localVoiceCloneUrl: 'http://127.0.0.1:8890/synthesize',
+        llmProvider: 'none',
+        ttsProvider: 'none',
+      },
+      ttsFetch: ttsRaceFetch,
+      ttsCache: cache,
+    });
+
+    const createA = await fetch(`${ttsServer.baseUrl}/api/voices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Race A',
+        consent: true,
+        mimeType: 'audio/wav',
+        audioBase64: makeSampleBase64(),
+      }),
+    });
+    const profileA = ((await createA.json()) as { voice: { id: string } }).voice.id;
+
+    const inFlightTts = fetch(`${ttsServer.baseUrl}/api/tts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: 'Race cue!',
+        persona: 'custom',
+        voiceProfileId: profileA,
+      }),
+    });
+
+    await ttsEntered.promise;
+    const delA = await fetch(`${ttsServer.baseUrl}/api/voices/${profileA}`, {
+      method: 'DELETE',
+    });
+    expect(delA.status).toBe(200);
+
+    ttsRelease.resolve();
+    const ttsRes = await inFlightTts;
+    expect(ttsRes.status).toBe(200);
+
+    await expect(
+      fs.stat(path.join(dataDir, 'tts-cache', profileA)),
+    ).rejects.toThrow();
+    expect(cache.size).toBe(0);
+    expect(cache.bytesUsed).toBe(0);
+
+    // Repro B: POST /api/voices/:id/prewarm paused on cue #2 while DELETE executes
+    const prewarmCue2Entered = makeDeferred<void>();
+    const prewarmCue2Release = makeDeferred<void>();
+    let prewarmCall = 0;
+    const prewarmRaceFetch: TtsFetchLike = async () => {
+      prewarmCall += 1;
+      if (prewarmCall === 2) {
+        prewarmCue2Entered.resolve();
+        await prewarmCue2Release.promise;
+      }
+      const audio = Buffer.from(`WAV:prewarm-${prewarmCall}`);
+      return {
+        ok: true,
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+        arrayBuffer: async () =>
+          audio.buffer.slice(audio.byteOffset, audio.byteOffset + audio.byteLength),
+      };
+    };
+
+    const prewarmServer = await startServer({
+      config: {
+        dataDir,
+        localVoiceCloneUrl: 'http://127.0.0.1:8890/synthesize',
+        llmProvider: 'none',
+        ttsProvider: 'none',
+      },
+      ttsFetch: prewarmRaceFetch,
+      ttsCache: cache,
+    });
+
+    const createB = await fetch(`${prewarmServer.baseUrl}/api/voices`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Race B',
+        consent: true,
+        mimeType: 'audio/wav',
+        audioBase64: makeSampleBase64(),
+      }),
+    });
+    const profileB = ((await createB.json()) as { voice: { id: string } }).voice.id;
+
+    const inFlightPrewarm = fetch(
+      `${prewarmServer.baseUrl}/api/voices/${profileB}/prewarm`,
+      { method: 'POST' },
+    );
+
+    await prewarmCue2Entered.promise;
+    const delB = await fetch(`${prewarmServer.baseUrl}/api/voices/${profileB}`, {
+      method: 'DELETE',
+    });
+    expect(delB.status).toBe(200);
+
+    prewarmCue2Release.resolve();
+    const prewarmRes = await inFlightPrewarm;
+    expect(prewarmRes.status).toBe(404);
+
+    await expect(
+      fs.stat(path.join(dataDir, 'tts-cache', profileB)),
+    ).rejects.toThrow();
+    expect(cache.size).toBe(0);
+    expect(cache.bytesUsed).toBe(0);
+  });
+
+  it('returns 500 consistently on corrupt profiles.json across voices, tts, and prewarm routes', async () => {
+    const dataDir = await makeTempDir();
+    await fs.mkdir(path.join(dataDir, 'voices'), { recursive: true });
+    await fs.writeFile(
+      path.join(dataDir, 'voices', 'profiles.json'),
+      '{not-valid-json',
+      'utf8',
+    );
+
+    const { baseUrl } = await startServer({
+      config: {
+        dataDir,
+        localVoiceCloneUrl: 'http://127.0.0.1:8890/synthesize',
+        llmProvider: 'none',
+        ttsProvider: 'none',
+      },
+    });
+
+    expect((await fetch(`${baseUrl}/api/health`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/voices`)).status).toBe(500);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/tts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: 'Guard!',
+            persona: 'custom',
+            voiceProfileId: 'vp_0123456789abcdef',
+          }),
+        })
+      ).status,
+    ).toBe(500);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/voices/vp_0123456789abcdef/prewarm`, {
+          method: 'POST',
+        })
+      ).status,
+    ).toBe(500);
   });
 });

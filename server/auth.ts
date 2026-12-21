@@ -60,22 +60,46 @@ export function getClientIp(req: IncomingMessage): string {
   return trimmed.startsWith('::ffff:') ? trimmed.slice('::ffff:'.length) : trimmed;
 }
 
+export interface PinHeaderResult {
+  present: boolean;
+  duplicate: boolean;
+  value: string | null;
+}
+
 /**
  * Reads a single unambiguous `X-Boxing-Mate-Pin` header value.
- * Duplicate headers are rejected as `undefined`.
+ * Inspects `req.rawHeaders` so duplicate headers are detected even when Node's
+ * HTTP parser comma-joins them into a single string on `req.headers`.
  */
-export function readPinHeader(req: IncomingMessage): {
-  present: boolean;
-  value: string | undefined;
-} {
+export function readPinHeader(req: IncomingMessage): PinHeaderResult {
+  if (Array.isArray(req.rawHeaders)) {
+    let matchCount = 0;
+    let matchedValue: string | null = null;
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i];
+      if (typeof name === 'string' && name.toLowerCase() === PIN_HEADER_NAME) {
+        matchCount += 1;
+        if (matchCount > 1) {
+          return { present: true, duplicate: true, value: null };
+        }
+        const val = req.rawHeaders[i + 1];
+        matchedValue = typeof val === 'string' ? val.trim() : null;
+      }
+    }
+    if (matchCount === 0) {
+      return { present: false, duplicate: false, value: null };
+    }
+    return { present: true, duplicate: false, value: matchedValue };
+  }
+
   const raw = req.headers[PIN_HEADER_NAME];
   if (raw === undefined) {
-    return { present: false, value: undefined };
+    return { present: false, duplicate: false, value: null };
   }
   if (Array.isArray(raw)) {
-    return { present: true, value: undefined };
+    return { present: true, duplicate: true, value: null };
   }
-  return { present: true, value: raw.trim() };
+  return { present: true, duplicate: false, value: raw.trim() };
 }
 
 /**

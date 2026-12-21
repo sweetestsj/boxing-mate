@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,8 +52,8 @@ from typing import Any
 MAX_REQUEST_BYTES = 15 * 1024 * 1024  # 15 MiB (covers 10 MiB sample in base64 + JSON)
 MAX_SAMPLE_BYTES = 10 * 1024 * 1024
 MAX_TEXT_LENGTH = 1200
-SAFE_EXT_RE = re.compile(r"^[a-z0-9]{1,8}$")
-SAFE_PROFILE_ID_RE = re.compile(r"^vp_[a-f0-9]{16}$")
+SAFE_EXT_RE = re.compile(r"\A[a-z0-9]{1,8}\Z")
+SAFE_PROFILE_ID_RE = re.compile(r"\Avp_[a-f0-9]{16}\Z")
 
 MIME_TO_EXT = {
     "audio/webm": "webm",
@@ -123,21 +124,28 @@ def _find_generated_wav(work_dir: Path, exclude: Path) -> Path:
     return wavs[0]
 
 
-def synthesize_with_chatterbox(text: str, ref_wav: Path, work_dir: Path, cache: dict[str, Any]) -> bytes:
+def synthesize_with_chatterbox(
+    text: str,
+    ref_wav: Path,
+    work_dir: Path,
+    cache: dict[str, Any],
+    lock: threading.Lock,
+) -> bytes:
     import torch  # type: ignore[import-not-found]
     import torchaudio  # type: ignore[import-not-found]
     from chatterbox.tts import ChatterboxTTS  # type: ignore[import-not-found]
 
-    model = cache.get("chatterbox_model")
-    if model is None:
-        device = "mps" if torch.backends.mps.is_available() else "cpu"
-        model = ChatterboxTTS.from_pretrained(device=device)
-        cache["chatterbox_model"] = model
+    with lock:
+        model = cache.get("chatterbox_model")
+        if model is None:
+            device = "mps" if torch.backends.mps.is_available() else "cpu"
+            model = ChatterboxTTS.from_pretrained(device=device)
+            cache["chatterbox_model"] = model
 
-    wav_tensor = model.generate(text, audio_prompt_path=str(ref_wav))
-    out_path = work_dir / "output.wav"
-    torchaudio.save(str(out_path), wav_tensor, model.sr)
-    return out_path.read_bytes()
+        wav_tensor = model.generate(text, audio_prompt_path=str(ref_wav))
+        out_path = work_dir / "output.wav"
+        torchaudio.save(str(out_path), wav_tensor, model.sr)
+        return out_path.read_bytes()
 
 
 def synthesize_with_mlx_audio(text: str, ref_wav: Path, work_dir: Path) -> bytes:
@@ -147,16 +155,11 @@ def synthesize_with_mlx_audio(text: str, ref_wav: Path, work_dir: Path) -> bytes
         sys.executable,
         "-m",
         "mlx_audio.tts.generate",
-        "--model",
-        model_id,
-        "--text",
-        text,
-        "--ref_audio",
-        str(ref_wav),
-        "--file_prefix",
-        str(out_prefix),
-        "--audio_format",
-        "wav",
+        f"--model={model_id}",
+        f"--text={text}",
+        f"--ref_audio={ref_wav}",
+        f"--file_prefix={out_prefix}",
+        "--audio_format=wav",
     ]
     subprocess.run(cmd, check=True, timeout=120)
     return _find_generated_wav(work_dir, ref_wav).read_bytes()
@@ -171,16 +174,11 @@ def synthesize_with_f5_tts(text: str, ref_wav: Path, work_dir: Path) -> bytes:
     ref_text = os.environ.get("F5_TTS_REF_TEXT", "")
     cmd = [
         cli,
-        "--ref_audio",
-        str(ref_wav),
-        "--ref_text",
-        ref_text,
-        "--gen_text",
-        text,
-        "--output_dir",
-        str(out_dir),
-        "--output_file",
-        "output.wav",
+        f"--ref_audio={ref_wav}",
+        f"--ref_text={ref_text}",
+        f"--gen_text={text}",
+        f"--output_dir={out_dir}",
+        "--output_file=output.wav",
     ]
     subprocess.run(cmd, check=True, timeout=120)
     return _find_generated_wav(out_dir, ref_wav).read_bytes()
@@ -192,6 +190,7 @@ def synthesize_audio(
     sample_bytes: bytes,
     sample_ext: str,
     model_cache: dict[str, Any],
+    chatterbox_lock: threading.Lock,
 ) -> bytes:
     active_backend = detect_backend(requested_backend)
     if active_backend is None:
@@ -207,7 +206,9 @@ def synthesize_audio(
         ref_wav = convert_to_wav_if_needed(raw_sample, work_dir)
 
         if active_backend == "chatterbox":
-            return synthesize_with_chatterbox(text, ref_wav, work_dir, model_cache)
+            return synthesize_with_chatterbox(
+                text, ref_wav, work_dir, model_cache, chatterbox_lock
+            )
         if active_backend == "mlx-audio":
             return synthesize_with_mlx_audio(text, ref_wav, work_dir)
         if active_backend == "f5-tts":
@@ -217,6 +218,7 @@ def synthesize_audio(
 
 def make_handler(requested_backend: str, api_key: str | None) -> type[BaseHTTPRequestHandler]:
     model_cache: dict[str, Any] = {}
+    chatterbox_lock = threading.Lock()
 
     class VoiceCloneHandler(BaseHTTPRequestHandler):
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -286,7 +288,7 @@ def make_handler(requested_backend: str, api_key: str | None) -> type[BaseHTTPRe
             if not isinstance(text, str) or not (1 <= len(text.strip()) <= MAX_TEXT_LENGTH):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid text"})
                 return
-            if not isinstance(profile_id, str) or not SAFE_PROFILE_ID_RE.match(profile_id):
+            if not isinstance(profile_id, str) or not SAFE_PROFILE_ID_RE.fullmatch(profile_id):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid voiceProfileId"})
                 return
             if not isinstance(sample_b64, str) or not sample_b64:
@@ -294,7 +296,7 @@ def make_handler(requested_backend: str, api_key: str | None) -> type[BaseHTTPRe
                 return
 
             sample_ext = MIME_TO_EXT.get(sample_mime, "wav")
-            if not SAFE_EXT_RE.match(sample_ext):
+            if not SAFE_EXT_RE.fullmatch(sample_ext):
                 sample_ext = "wav"
 
             try:
@@ -314,6 +316,7 @@ def make_handler(requested_backend: str, api_key: str | None) -> type[BaseHTTPRe
                     sample_bytes=sample_bytes,
                     sample_ext=sample_ext,
                     model_cache=model_cache,
+                    chatterbox_lock=chatterbox_lock,
                 )
             except BackendUnavailableError as exc:
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
@@ -348,12 +351,13 @@ def main() -> None:
 
     api_key = os.environ.get("LOCAL_VOICE_CLONE_API_KEY", "").strip() or None
     active = detect_backend(args.backend)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.backend, api_key))
+    bound_host, bound_port = server.server_address[:2]
     print(
-        f"[voice-clone] listening on http://{args.host}:{args.port}/synthesize "
+        f"[voice-clone] listening on http://{bound_host}:{bound_port}/synthesize "
         f"(requested={args.backend}, active={active or 'none'}, auth={'bearer' if api_key else 'none'})",
         flush=True,
     )
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.backend, api_key))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

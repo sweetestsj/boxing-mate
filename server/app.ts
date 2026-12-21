@@ -61,6 +61,7 @@ import {
   VoiceProfileLimitError,
   VoiceProfileNotFoundError,
   VoiceProfileStore,
+  VoiceProfileStoreError,
   isValidVoiceProfileId,
   validateCreateVoiceProfilePayload,
 } from './voiceProfiles.js';
@@ -1331,6 +1332,7 @@ export function createBoxingMateServer(
     const pinHeader = readPinHeader(req);
     if (
       !pinHeader.present ||
+      pinHeader.duplicate ||
       !verifyPinConstantTime(config.accessPin, pinHeader.value)
     ) {
       pinRateLimiter.recordFailure(clientIp);
@@ -1460,6 +1462,11 @@ export function createBoxingMateServer(
         }
 
         const headerPin = readPinHeader(req);
+        if (headerPin.duplicate) {
+          pinRateLimiter.recordFailure(clientIp);
+          sendJson(res, 401, { error: 'Invalid or missing PIN.' });
+          return;
+        }
         let suppliedPin: unknown = undefined;
         if (headerPin.present) {
           suppliedPin = headerPin.value;
@@ -1623,6 +1630,10 @@ export function createBoxingMateServer(
             sendJson(res, 404, { error: 'Voice profile not found.' });
             return;
           }
+          if (err instanceof VoiceProfileStoreError) {
+            sendJson(res, 500, { error: 'Internal Server Error' });
+            return;
+          }
           if (err instanceof TtsUnconfiguredError) {
             sendJson(res, 503, { error: err.message });
             return;
@@ -1766,6 +1777,10 @@ export function createBoxingMateServer(
           } catch (err) {
             if (err instanceof VoiceProfileNotFoundError) {
               sendJson(res, 404, { error: 'Voice profile not found.' });
+              return;
+            }
+            if (err instanceof VoiceProfileStoreError) {
+              sendJson(res, 500, { error: 'Internal Server Error' });
               return;
             }
             if (err instanceof TtsUnconfiguredError) {

@@ -97,6 +97,13 @@ export class VoiceProfileNotFoundError extends Error {
   }
 }
 
+export class VoiceProfileStoreError extends Error {
+  constructor(message = 'Voice profile store error.') {
+    super(message);
+    this.name = 'VoiceProfileStoreError';
+  }
+}
+
 export function isValidVoiceProfileId(id: unknown): id is string {
   return typeof id === 'string' && VOICE_PROFILE_ID_RE.test(id);
 }
@@ -427,12 +434,19 @@ export class VoiceProfileStore {
       if (code === 'ENOENT') {
         return [];
       }
-      throw err;
+      throw new VoiceProfileStoreError('Unable to read voice profile metadata.');
     }
 
-    const parsed: unknown = JSON.parse(raw);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new VoiceProfileStoreError('profiles.json is corrupted: invalid JSON.');
+    }
     if (!Array.isArray(parsed)) {
-      throw new Error('profiles.json is corrupted: expected an array.');
+      throw new VoiceProfileStoreError(
+        'profiles.json is corrupted: expected an array.',
+      );
     }
     const valid: StoredVoiceProfile[] = [];
     for (const item of parsed) {
